@@ -43,6 +43,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ramstream.cache.CacheData.CacheStats
 import com.ramstream.common.config.SourceConfigStore.StoredSource
+import com.ramstream.source.lx.LxScriptData.LxScriptEntry
+import com.ramstream.source.online.OnlineTrackData.OnlinePlatform
+import com.ramstream.source.online.OnlineTrackData.OnlineTrack
 import com.ramstream.source.shared.RemoteSourceData.RemoteEntry
 import java.util.concurrent.Executors
 
@@ -59,6 +62,16 @@ interface NativePageBackend {
     fun cacheStats(): CacheStats
     fun maxMemoryBytes(): Long
     fun openWebConfig()
+    fun loadLxScripts(): List<LxScriptEntry> = emptyList()
+    fun activeLxScriptId(): String? = null
+    fun activeLxSources(): String = ""
+    fun importLxScript(filePath: String): LxScriptEntry =
+        throw UnsupportedOperationException("LX runtime not configured")
+    fun activateLxScript(id: String): LxScriptEntry =
+        throw UnsupportedOperationException("LX runtime not configured")
+    fun deleteLxScript(id: String): Boolean = false
+    fun searchOnline(platform: OnlinePlatform?, keyword: String): List<OnlineTrack> = emptyList()
+    fun playOnlineTrack(track: OnlineTrack, quality: String): Boolean = false
 }
 
 /**
@@ -107,7 +120,7 @@ fun RamStreamNativePage(backend: NativePageBackend) {
     var statusText by remember { mutableStateOf("正在读取远程数据源...") }
     var errorText by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
-    var showManager by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf("remote") } // remote | online | manager
     var editingSource by remember { mutableStateOf<StoredSource?>(null) }
 
     fun loadDir(sourceId: String, path: String) {
@@ -188,17 +201,41 @@ fun RamStreamNativePage(backend: NativePageBackend) {
                     reloadSources()
                 }
                 ActionPill(
-                    if (showManager) "返回浏览" else "管理数据源",
-                    if (showManager) CardBg else Accent,
-                    if (showManager) TextPrimary else Color.White,
+                    "远程存储",
+                    if (activeTab == "remote") Accent else CardBg,
+                    if (activeTab == "remote") Color.White else TextPrimary,
                 ) {
-                    showManager = !showManager
-                    if (!showManager) editingSource = null
+                    activeTab = "remote"
+                    editingSource = null
+                }
+                ActionPill(
+                    "在线搜索",
+                    if (activeTab == "online") Accent else CardBg,
+                    if (activeTab == "online") Color.White else TextPrimary,
+                ) {
+                    activeTab = "online"
+                    editingSource = null
+                }
+                ActionPill(
+                    "管理数据源",
+                    if (activeTab == "manager") Accent else CardBg,
+                    if (activeTab == "manager") Color.White else TextPrimary,
+                ) {
+                    activeTab = "manager"
+                    editingSource = null
                 }
             }
         }
 
-        if (showManager) {
+        if (activeTab == "online") {
+            OnlineSearchPanel(
+                backend = backend,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+            return@Column
+        }
+
+        if (activeTab == "manager") {
             SourceManagerPanel(
                 sources = sources,
                 editing = editingSource,
@@ -210,7 +247,7 @@ fun RamStreamNativePage(backend: NativePageBackend) {
                         runCatching { backend.saveSource(saved) }
                             .onSuccess { stored ->
                                 editingSource = null
-                                showManager = false
+                                activeTab = "remote"
                                 statusText = "已保存数据源：${stored.name()}"
                                 reloadSources(stored.id())
                             }
@@ -352,6 +389,233 @@ fun RamStreamNativePage(backend: NativePageBackend) {
                     BasicText(
                         if (entry.directory()) "目录" else formatSize(entry.contentLength()),
                         style = TextStyle(color = TextMuted, fontSize = 12.sp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnlineSearchPanel(
+    backend: NativePageBackend,
+    modifier: Modifier,
+) {
+    var scripts by remember { mutableStateOf<List<LxScriptEntry>>(emptyList()) }
+    var activeScriptId by remember { mutableStateOf<String?>(null) }
+    var activeSources by remember { mutableStateOf("") }
+    var scriptPathInput by remember { mutableStateOf("") }
+    var keyword by remember { mutableStateOf("") }
+    var platformFilter by remember { mutableStateOf<OnlinePlatform?>(null) }
+    var quality by remember { mutableStateOf("flac") }
+    var results by remember { mutableStateOf<List<OnlineTrack>>(emptyList()) }
+    var status by remember { mutableStateOf("请先导入 LX 自定义音源 .js 文件，然后搜索网易云 / QQ音乐 / 酷狗") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun refreshScripts() {
+        ioExecutor.submit {
+            runCatching { backend.loadLxScripts() }
+                .onSuccess { list ->
+                    scripts = list
+                    activeScriptId = backend.activeLxScriptId()
+                    activeSources = backend.activeLxSources()
+                }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshScripts()
+    }
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // LX 自定义音源导入与切换区
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(CardBg)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LabeledField(
+                    "LX 音源本地路径或 https:// 订阅链接（支持 ikun / lx-music *.js）",
+                    scriptPathInput,
+                    "https://.../source.js 或 C:\\...\\source.js",
+                    Modifier.weight(1f),
+                ) { scriptPathInput = it }
+                Box(modifier = Modifier.padding(top = 16.dp)) {
+                    ActionPill("导入音源", Accent, Color.White) {
+                        val path = scriptPathInput.trim().removeSurrounding("\"")
+                        if (path.isEmpty()) return@ActionPill
+                        error = null
+                        status = "正在 QuickJS 中加载音源脚本..."
+                        ioExecutor.submit {
+                            runCatching { backend.importLxScript(path) }
+                                .onSuccess { imported ->
+                                    scriptPathInput = ""
+                                    status = "已导入并启用音源：${imported.name()} v${imported.version()}"
+                                    refreshScripts()
+                                }
+                                .onFailure { err ->
+                                    error = err.message ?: err.javaClass.simpleName
+                                    status = "导入失败"
+                                }
+                        }
+                    }
+                }
+            }
+
+            if (scripts.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText("已导入：", style = TextStyle(color = TextMuted, fontSize = 11.sp))
+                    scripts.forEach { s ->
+                        val selected = s.id() == activeScriptId
+                        ActionPill(
+                            "${s.name()} ${s.version()}",
+                            if (selected) Accent else ItemBg,
+                            if (selected) Color.White else TextPrimary,
+                        ) {
+                            ioExecutor.submit {
+                                runCatching { backend.activateLxScript(s.id()) }
+                                    .onSuccess {
+                                        status = "已切换音源：${s.name()}"
+                                        refreshScripts()
+                                    }
+                                    .onFailure { err -> error = err.message ?: err.javaClass.simpleName }
+                            }
+                        }
+                        ActionPill("×", DangerBg, Danger) {
+                            ioExecutor.submit {
+                                backend.deleteLxScript(s.id())
+                                refreshScripts()
+                            }
+                        }
+                    }
+                    if (activeSources.isNotBlank()) {
+                        BasicText("支持：$activeSources", style = TextStyle(color = TextMuted, fontSize = 11.sp))
+                    }
+                }
+            }
+        }
+
+        // 搜索栏 + 平台 + 音质
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(CardBg)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LabeledField("搜索歌曲 / 歌手", keyword, "输入歌名或歌手...", Modifier.weight(1f)) { keyword = it }
+                Box(modifier = Modifier.padding(top = 16.dp)) {
+                    ActionPill("搜索", Accent, Color.White) {
+                        val kw = keyword.trim()
+                        if (kw.isEmpty()) return@ActionPill
+                        error = null
+                        status = "正在搜索 \"$kw\" ..."
+                        ioExecutor.submit {
+                            runCatching { backend.searchOnline(platformFilter, kw) }
+                                .onSuccess { list ->
+                                    results = list
+                                    status = "找到 ${list.size} 首结果（点击即可通过 LX 音源解析并送入 SPW 播放）"
+                                }
+                                .onFailure { err ->
+                                    error = err.message ?: err.javaClass.simpleName
+                                    status = "搜索失败"
+                                }
+                        }
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicText("平台：", style = TextStyle(color = TextMuted, fontSize = 11.sp))
+                ActionPill("全部", if (platformFilter == null) Accent else ItemBg, if (platformFilter == null) Color.White else TextPrimary) {
+                    platformFilter = null
+                }
+                OnlinePlatform.values().forEach { p ->
+                    ActionPill(
+                        p.displayName(),
+                        if (platformFilter == p) Accent else ItemBg,
+                        if (platformFilter == p) Color.White else TextPrimary,
+                    ) { platformFilter = p }
+                }
+                Spacer(Modifier.width(12.dp))
+                BasicText("音质：", style = TextStyle(color = TextMuted, fontSize = 11.sp))
+                listOf("flac", "320k", "128k").forEach { q ->
+                    ActionPill(q.uppercase(), if (quality == q) Accent else ItemBg, if (quality == q) Color.White else TextPrimary) {
+                        quality = q
+                    }
+                }
+            }
+        }
+
+        if (error != null) {
+            BasicText(
+                error ?: "",
+                style = TextStyle(color = Danger, fontSize = 12.sp),
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(DangerBg).padding(8.dp),
+            )
+        } else {
+            BasicText(status, style = TextStyle(color = TextMuted, fontSize = 12.sp))
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(results, key = { it.stableId() }) { track ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ItemBg)
+                        .clickable {
+                            error = null
+                            status = "正在通过 LX 音源解析：${track.title()} (${quality.uppercase()})..."
+                            ioExecutor.submit {
+                                runCatching { backend.playOnlineTrack(track, quality) }
+                                    .onSuccess { ok ->
+                                        status = if (ok) {
+                                            "正在 SPW 中播放：${track.title()} — ${track.artist()}"
+                                        } else {
+                                            "播放失败：请确认已导入兼容的 LX 音源且 SPW 引擎已就绪"
+                                        }
+                                    }
+                                    .onFailure { err ->
+                                        error = err.message ?: err.javaClass.simpleName
+                                        status = "解析失败"
+                                    }
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        BasicText(
+                            track.title(),
+                            style = TextStyle(color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                        )
+                        BasicText(
+                            "${track.artist()}${if (track.album().isNotBlank()) " · ${track.album()}" else ""}",
+                            style = TextStyle(color = TextMuted, fontSize = 11.sp),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    BasicText(
+                        track.platform().displayName(),
+                        style = TextStyle(color = Accent, fontSize = 12.sp),
                     )
                 }
             }

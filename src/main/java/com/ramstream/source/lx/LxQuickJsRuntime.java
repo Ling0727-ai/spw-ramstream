@@ -1,0 +1,415 @@
+package com.ramstream.source.lx;
+
+import com.ramstream.common.json.MiniJson;
+import com.ramstream.source.lx.LxScriptData.LxScriptEntry;
+import com.ramstream.source.online.OnlineTrackData.OnlineTrack;
+import io.roastedroot.quickjs4j.core.Builtins;
+import io.roastedroot.quickjs4j.core.Engine;
+import io.roastedroot.quickjs4j.core.Runner;
+import java.io.Closeable;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+
+/**
+ * 基于 QuickJS4J（纯 Java 字节码 QuickJS，零 native DLL，完整 ES2020 / async-await）的 LX 自定义音源宿主。
+ *
+ * <p>线程模型：所有 QuickJS 调用严格串行绑定到单一 daemon 线程。
+ * HTTP 请求由 Java OkHttpClient 代发，JS ↔ Java 边界统一走 JSON 字符串。
+ */
+public final class LxQuickJsRuntime implements Closeable {
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final HexFormat HEX = HexFormat.of();
+    private static final MediaType JSON_MEDIA = MediaType.get("application/json; charset=utf-8");
+
+    private final OkHttpClient httpClient;
+    private final ExecutorService jsExecutor;
+    private final ConcurrentHashMap<String, CompletableFuture<String>> pendingRequests = new ConcurrentHashMap<>();
+    private final AtomicLong reqSeq = new AtomicLong();
+
+    private Runner runner;
+    private volatile LxScriptEntry activeScript;
+    private volatile String supportedSourcesSummary = "";
+    private volatile boolean closed;
+
+    public LxQuickJsRuntime(OkHttpClient httpClient) {
+        this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
+        this.jsExecutor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "spw-ramstream-lx-quickjs");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    public LxScriptEntry activeScript() {
+        return activeScript;
+    }
+
+    public String supportedSourcesSummary() {
+        return supportedSourcesSummary;
+    }
+
+    public void loadScript(LxScriptEntry entry, String scriptContent) throws IOException {
+        Objects.requireNonNull(entry, "entry must not be null");
+        Objects.requireNonNull(scriptContent, "scriptContent must not be null");
+        ensureOpen();
+        CompletableFuture<Void> ready = new CompletableFuture<>();
+        jsExecutor.submit(() -> {
+            try {
+                destroyRunner();
+                Runner next = createRunner(entry);
+                next.compileAndExec(BOOTSTRAP_JS);
+                next.compileAndExec(scriptContent);
+                runner = next;
+                activeScript = entry;
+                ready.complete(null);
+            } catch (Throwable ex) {
+                destroyRunner();
+                ready.completeExceptionally(ex);
+            }
+        });
+        await(ready, 30, "加载 LX 音源脚本超时");
+    }
+
+    public URI resolveMusicUrl(OnlineTrack track, String quality) throws IOException {
+        Objects.requireNonNull(track, "track must not be null");
+        ensureOpen();
+        if (activeScript == null) {
+            throw new IOException("尚未加载任何 LX 自定义音源脚本");
+        }
+        String reqId = "req-" + reqSeq.incrementAndGet();
+        CompletableFuture<String> future = new CompletableFuture<>();
+        pendingRequests.put(reqId, future);
+
+        Map<String, Object> musicInfo = new LinkedHashMap<>();
+        musicInfo.put("id", track.songId());
+        musicInfo.put("songmid", track.songId());
+        musicInfo.put("hash", track.songId());
+        musicInfo.put("name", track.title());
+        musicInfo.put("singer", track.artist());
+        musicInfo.put("albumName", track.album());
+        musicInfo.put("albumId", track.extraHash());
+        musicInfo.put("interval", formatDuration(track.durationMs()));
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("reqId", reqId);
+        payload.put("source", track.platform().lxKey());
+        payload.put("action", "musicUrl");
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("type", quality == null || quality.isBlank() ? "320k" : quality);
+        info.put("musicInfo", musicInfo);
+        payload.put("info", info);
+
+        String payloadLiteral = MiniJson.stringify(MiniJson.stringify(payload));
+        jsExecutor.submit(() -> {
+            Runner current = runner;
+            if (current == null || closed) {
+                future.completeExceptionally(new IOException("LX 音源运行时已关闭"));
+                return;
+            }
+            try {
+                current.compileAndExec("globalThis.__lxDispatch(" + payloadLiteral + ");");
+            } catch (Throwable ex) {
+                future.completeExceptionally(new IOException("调用 LX 脚本失败: " + ex.getMessage(), ex));
+            }
+        });
+
+        try {
+            String urlStr = await(future, 25, "LX 音源解析播放链接超时");
+            if (urlStr == null || urlStr.isBlank() || (!urlStr.startsWith("http://") && !urlStr.startsWith("https://"))) {
+                throw new IOException("LX 音源返回了无效链接");
+            }
+            return URI.create(urlStr.trim());
+        } finally {
+            pendingRequests.remove(reqId);
+        }
+    }
+
+    private Runner createRunner(LxScriptEntry entry) {
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("name", entry.name());
+        meta.put("version", entry.version());
+        meta.put("description", entry.description());
+        String metaJson = MiniJson.stringify(meta);
+
+        Builtins builtins = Builtins.builder("lx_host")
+                .addStringToVoid("inited", sources -> supportedSourcesSummary = sources == null ? "" : sources)
+                .addStringToVoid("complete", json -> {
+                    try {
+                        Map<String, Object> map = MiniJson.parseObject(json);
+                        String reqId = str(map.get("reqId"));
+                        boolean ok = Boolean.TRUE.equals(map.get("ok"));
+                        String value = str(map.get("value"));
+                        CompletableFuture<String> future = pendingRequests.remove(reqId);
+                        if (future != null) {
+                            if (ok) {
+                                future.complete(value);
+                            } else {
+                                future.completeExceptionally(new IOException(value.isBlank() ? "LX 音源解析失败" : value));
+                            }
+                        }
+                    } catch (RuntimeException ignored) {
+                    }
+                })
+                .addVoidToString("scriptMeta", () -> metaJson)
+                .addStringToString("httpRequest", this::executeHostHttpRequest)
+                .addStringToString("md5", text -> {
+                    try {
+                        byte[] digest = MessageDigest.getInstance("MD5")
+                                .digest((text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+                        return HEX.formatHex(digest);
+                    } catch (Exception ex) {
+                        return "";
+                    }
+                })
+                .addIntToString("randomHex", size -> {
+                    int safe = size == null ? 16 : Math.max(1, Math.min(256, size));
+                    byte[] buf = new byte[safe];
+                    RANDOM.nextBytes(buf);
+                    return HEX.formatHex(buf);
+                })
+                .addStringToString("base64Encode", text ->
+                        Base64.getEncoder().encodeToString((text == null ? "" : text).getBytes(StandardCharsets.UTF_8)))
+                .addStringToString("base64Decode", b64 -> {
+                    try {
+                        return new String(Base64.getDecoder().decode(b64 == null ? "" : b64), StandardCharsets.UTF_8);
+                    } catch (IllegalArgumentException ex) {
+                        return "";
+                    }
+                })
+                .build();
+
+        Engine engine = Engine.builder().addBuiltins(builtins).build();
+        return Runner.builder().withEngine(engine).build();
+    }
+
+    private String executeHostHttpRequest(String reqJson) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            Map<String, Object> req = MiniJson.parseObject(reqJson);
+            String url = str(req.get("url"));
+            String method = str(req.get("method"));
+            if (method.isEmpty()) {
+                method = "GET";
+            }
+            Request.Builder builder = new Request.Builder().url(url);
+            Object headersObj = req.get("headers");
+            if (headersObj instanceof Map<?, ?> headers) {
+                for (Map.Entry<?, ?> entry : headers.entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null) {
+                        builder.header(String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));
+                    }
+                }
+            }
+            Object bodyObj = req.get("body");
+            if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method)) {
+                String bodyStr = bodyObj == null ? "" : (bodyObj instanceof String s ? s : MiniJson.stringify(bodyObj));
+                builder.method(method.toUpperCase(), RequestBody.create(bodyStr, JSON_MEDIA));
+            } else {
+                builder.method(method.toUpperCase(), null);
+            }
+
+            try (Response response = httpClient.newCall(builder.build()).execute()) {
+                ResponseBody body = response.body();
+                String bodyText = body == null ? "" : body.string();
+                Map<String, String> respHeaders = new LinkedHashMap<>();
+                for (String name : response.headers().names()) {
+                    respHeaders.put(name.toLowerCase(), response.header(name));
+                }
+                result.put("error", null);
+                result.put("statusCode", response.code());
+                result.put("headers", respHeaders);
+                result.put("body", bodyText);
+            }
+        } catch (Throwable ex) {
+            result.put("error", ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+            result.put("statusCode", 0);
+            result.put("headers", Map.of());
+            result.put("body", "");
+        }
+        return MiniJson.stringify(result);
+    }
+
+    private void destroyRunner() {
+        Runner current = runner;
+        runner = null;
+        if (current != null) {
+            try {
+                current.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void ensureOpen() throws IOException {
+        if (closed) {
+            throw new IOException("LxQuickJsRuntime is closed");
+        }
+    }
+
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        for (CompletableFuture<String> f : pendingRequests.values()) {
+            f.completeExceptionally(new IOException("LxQuickJsRuntime closed"));
+        }
+        pendingRequests.clear();
+        jsExecutor.submit(this::destroyRunner);
+        jsExecutor.shutdownNow();
+    }
+
+    private static <T> T await(CompletableFuture<T> future, long seconds, String timeoutMsg) throws IOException {
+        try {
+            return future.get(seconds, TimeUnit.SECONDS);
+        } catch (TimeoutException ex) {
+            throw new IOException(timeoutMsg, ex);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("操作被中断", ex);
+        } catch (Exception ex) {
+            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            if (cause instanceof IOException ioEx) {
+                throw ioEx;
+            }
+            throw new IOException(cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage(), cause);
+        }
+    }
+
+    private static String str(Object obj) {
+        return obj == null ? "" : String.valueOf(obj);
+    }
+
+    private static String formatDuration(long durationMs) {
+        long totalSec = durationMs / 1000L;
+        long min = totalSec / 60L;
+        long sec = totalSec % 60L;
+        return String.format("%02d:%02d", min, sec);
+    }
+
+    private static final String BOOTSTRAP_JS = """
+            (function() {
+              const EVENT_NAMES = {
+                inited: 'inited',
+                request: 'request',
+                updateAlert: 'updateAlert',
+              };
+              const listeners = {};
+              const on = (eventName, handler) => {
+                if (typeof handler === 'function') {
+                  listeners[eventName] = handler;
+                }
+              };
+              const send = (eventName, data) => {
+                if (eventName === EVENT_NAMES.inited) {
+                  try {
+                    const keys = data && data.sources ? Object.keys(data.sources).join(',') : '';
+                    lx_host.inited(keys);
+                  } catch (_) {}
+                }
+              };
+              const request = (url, options, callback) => {
+                const opts = typeof options === 'function' ? {} : (options || {});
+                const cb = typeof options === 'function' ? options : callback;
+                const rawResp = lx_host.httpRequest(JSON.stringify({
+                  url: String(url),
+                  method: opts.method || 'GET',
+                  headers: opts.headers || {},
+                  body: opts.body !== undefined ? opts.body : (opts.form !== undefined ? opts.form : null),
+                }));
+                let parsed;
+                try {
+                  parsed = JSON.parse(rawResp);
+                } catch (e) {
+                  parsed = { error: 'Invalid HTTP bridge JSON', statusCode: 0, headers: {}, body: '' };
+                }
+                let body = parsed.body || '';
+                if (body && typeof body === 'string' && (body.trim().startsWith('{') || body.trim().startsWith('['))) {
+                  try { body = JSON.parse(body); } catch (_) {}
+                }
+                const err = parsed.error ? new Error(parsed.error) : null;
+                const resp = { statusCode: parsed.statusCode || 0, headers: parsed.headers || {}, body };
+                if (typeof cb === 'function') {
+                  cb(err, resp, parsed.body || '');
+                }
+                return () => {};
+              };
+              const utils = {
+                buffer: {
+                  from: (str) => String(str),
+                  bufToString: (buf, enc) => {
+                    if (enc === 'base64') return lx_host.base64Encode(String(buf));
+                    return String(buf);
+                  },
+                },
+                crypto: {
+                  md5: (str) => lx_host.md5(String(str)),
+                  randomBytes: (size) => lx_host.randomHex(Number(size) || 16),
+                },
+              };
+              let scriptInfo = { name: '', version: '1.0.0', description: '' };
+              try { scriptInfo = JSON.parse(lx_host.scriptMeta()); } catch (_) {}
+              globalThis.lx = {
+                EVENT_NAMES,
+                version: '2.0.0',
+                env: 'desktop',
+                currentScriptInfo: scriptInfo,
+                on,
+                send,
+                request,
+                utils,
+              };
+              globalThis.__lxDispatch = (payloadJson) => {
+                const payload = JSON.parse(payloadJson);
+                const handler = listeners[EVENT_NAMES.request];
+                if (!handler) {
+                  lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: false, value: '脚本未注册 request 监听器' }));
+                  return;
+                }
+                Promise.resolve()
+                  .then(() => handler({
+                    source: payload.source,
+                    action: payload.action,
+                    info: payload.info,
+                  }))
+                  .then((url) => {
+                    if (typeof url === 'string' && url.length > 0) {
+                      lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: true, value: url }));
+                    } else {
+                      lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: false, value: '脚本未返回有效音频直链' }));
+                    }
+                  })
+                  .catch((err) => {
+                    lx_host.complete(JSON.stringify({
+                      reqId: payload.reqId,
+                      ok: false,
+                      value: err && err.message ? err.message : String(err),
+                    }));
+                  });
+              };
+            })();
+            """;
+}

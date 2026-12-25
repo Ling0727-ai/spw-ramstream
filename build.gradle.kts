@@ -48,6 +48,9 @@ dependencies {
     // SMB2/3 客户端（支持 File.read(buf, fileOffset) 随机偏移读）
     implementation(libs.smbj)
 
+    // QuickJS4J 纯 Java 字节码引擎（零 native DLL，完整 ES2020 / async-await）
+    implementation(libs.quickjs4j)
+
     testImplementation(platform("org.junit:junit-bom:5.11.4"))
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

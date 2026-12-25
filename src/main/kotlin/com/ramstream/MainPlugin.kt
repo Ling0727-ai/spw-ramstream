@@ -13,7 +13,14 @@ import com.ramstream.playback.hook.SpwPlaybackHook
 import com.ramstream.playback.hook.nativeui.NativePageBackend
 import com.ramstream.playback.preload.PreloadService
 import com.ramstream.proxy.LoopbackProxyServer
+import com.ramstream.source.lx.LxQuickJsRuntime
+import com.ramstream.source.lx.LxScriptData.LxScriptEntry
+import com.ramstream.source.lx.LxScriptStore
 import com.ramstream.source.memory.InMemoryAudioSource
+import com.ramstream.source.online.OnlineSearchClient
+import com.ramstream.source.online.OnlineTrackData.OnlinePlatform
+import com.ramstream.source.online.OnlineTrackData.OnlineTrack
+import com.ramstream.source.http.HttpSourceFactory
 import com.ramstream.source.shared.LazyRemoteAudioSource
 import com.ramstream.source.shared.RemoteSourceData.RemoteEntry
 import com.ramstream.source.shared.SeekableAudioSource
@@ -67,6 +74,12 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
     private val smbPool = ConcurrentHashMap<String, SmbClientSession>()
 
     @Volatile
+    private var onlineSearchClient: OnlineSearchClient? = null
+
+    @Volatile
+    private var lxRuntime: LxQuickJsRuntime? = null
+
+    @Volatile
     private var lastOpenConsoleFlag: Boolean = false
 
     private val configListener: (ConfigHelper) -> Unit = { helper ->
@@ -91,6 +104,21 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
 
         val uiUrl = server.managementUiUrl()
         val store = SourceConfigStore(dataDir)
+        val lxStore = LxScriptStore(dataDir)
+        val searchClient = OnlineSearchClient.createDefault()
+        onlineSearchClient = searchClient
+        val quickJs = LxQuickJsRuntime(searchClient.httpClient())
+        lxRuntime = quickJs
+
+        runCatching {
+            val first = lxStore.loadAll().firstOrNull()
+            if (first != null) {
+                quickJs.loadScript(first, lxStore.readScriptContent(first))
+            }
+        }.onFailure { err ->
+            logger.log(Level.WARNING, "Failed to auto-load saved LX script", err)
+        }
+
         lateinit var bridgeRef: SpwHookBridge
 
         fun getWebDav(src: StoredSource): WebDavClient =
@@ -165,6 +193,54 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             override fun cacheStats(): CacheStats = cache.stats()
             override fun maxMemoryBytes(): Long = cache.maxMemoryBytes()
             override fun openWebConfig() = openInBrowser(uiUrl)
+
+            override fun loadLxScripts(): List<LxScriptEntry> = lxStore.loadAll()
+
+            override fun activeLxScriptId(): String? = quickJs.activeScript()?.id()
+
+            override fun activeLxSources(): String = quickJs.supportedSourcesSummary()
+
+            override fun importLxScript(filePath: String): LxScriptEntry {
+                val entry = lxStore.importFromPathOrUrl(filePath, searchClient.httpClient())
+                quickJs.loadScript(entry, lxStore.readScriptContent(entry))
+                return entry
+            }
+
+            override fun activateLxScript(id: String): LxScriptEntry {
+                val entry = lxStore.loadAll().firstOrNull { it.id() == id }
+                    ?: throw IllegalArgumentException("找不到音源脚本: $id")
+                quickJs.loadScript(entry, lxStore.readScriptContent(entry))
+                return entry
+            }
+
+            override fun deleteLxScript(id: String): Boolean = lxStore.deleteById(id)
+
+            override fun searchOnline(platform: OnlinePlatform?, keyword: String): List<OnlineTrack> =
+                if (platform == null) {
+                    searchClient.searchAll(keyword, 15)
+                } else {
+                    searchClient.search(platform, keyword, 25)
+                }
+
+            override fun playOnlineTrack(track: OnlineTrack, quality: String): Boolean {
+                val resolvedUri = quickJs.resolveMusicUrl(track, quality)
+                val remote = HttpSourceFactory.open(
+                    track.stableId(),
+                    "${track.title()}.$quality",
+                    resolvedUri,
+                    searchClient.httpClient(),
+                    null,
+                )
+                val cached = CachingAudioSource(remote, cache, false)
+                val loopbackUrl = server.registerSource(cached)
+                return bridgeRef.playInSpw(
+                    track.stableId(),
+                    track.title(),
+                    track.artist(),
+                    track.album(),
+                    loopbackUrl,
+                )
+            }
         }
 
         val bridge = SpwHookBridge(pageBackend) { openInBrowser(uiUrl) }
@@ -251,6 +327,9 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             webDavPool.clear()
             smbPool.values.forEach { runCatching { it.close() } }
             smbPool.clear()
+            lxRuntime?.close()
+            lxRuntime = null
+            onlineSearchClient = null
             logger.info { "Salt RAMStream stopped cleanly" }
         } finally {
             super.stop()
