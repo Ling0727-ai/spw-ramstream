@@ -1,0 +1,70 @@
+{
+  "configs": [
+    {
+      "title": "WebDAV / SMB 管理控制台",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "switch",
+          "key": "ui.open_console",
+          "title": "打开本机 Web 控制台",
+          "summary": "开启时立即用默认浏览器打开 WebDAV/SMB 添加与目录浏览页面（亦可双击 ~/.spw-ramstream/open-console.html）",
+          "default_value": false
+        },
+        {
+          "type": "switch",
+          "key": "ui.auto_open_on_start",
+          "title": "启动 SPW 时自动打开控制台",
+          "summary": "每次插件启动时自动弹出本机 Web 管理控制台",
+          "default_value": false
+        }
+      ]
+    },
+    {
+      "title": "常规与缓存",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "switch",
+          "key": "proxy.enabled",
+          "title": "启用本机回环 HTTP Range 代理",
+          "summary": "仅监听 127.0.0.1 随机端口，供 SPW 播放引擎拉取内存流",
+          "default_value": true
+        },
+        {
+          "type": "list",
+          "key": "cache.chunk_size_kb",
+          "title": "内存分块大小",
+          "summary": "每个缓存块的固定大小（推荐 256 KB 或 512 KB）",
+          "entries": ["128 KB", "256 KB", "512 KB", "1024 KB"],
+          "entry_values": ["128", "256", "512", "1024"],
+          "default_value": "256"
+        },
+        {
+          "type": "list",
+          "key": "cache.max_memory_mb",
+          "title": "内存缓存上限",
+          "summary": "超出后按 LRU 淘汰，不写入磁盘 Temp",
+          "entries": ["64 MB", "128 MB", "256 MB", "512 MB"],
+          "entry_values": ["64", "128", "256", "512"],
+          "default_value": "128"
+        }
+      ]
+    },
+    {
+      "title": "TLS 安全策略（WebDAV/HTTPS）",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "list",
+          "key": "tls.default_policy",
+          "title": "默认证书校验策略",
+          "summary": "SPW 精简运行时根证书可能不全，默认忽略校验；仍可在控制台按源切换严格/CA/钉扎",
+          "entries": ["忽略证书校验（默认）", "严格校验", "自定义 CA 证书", "证书 SHA-256 指纹钉扎"],
+          "entry_values": ["insecure", "strict", "custom_ca", "cert_pin"],
+          "default_value": "insecure"
+        }
+      ]
+    }
+  ]
+}
