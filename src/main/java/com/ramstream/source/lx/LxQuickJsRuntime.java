@@ -372,6 +372,80 @@ public final class LxQuickJsRuntime implements Closeable {
               };
               let scriptInfo = { name: '', version: '1.0.0', description: '' };
               try { scriptInfo = JSON.parse(lx_host.scriptMeta()); } catch (_) {}
+              globalThis.console = {
+                log: () => {},
+                info: () => {},
+                warn: () => {},
+                error: () => {},
+                debug: () => {},
+              };
+              globalThis.module = { exports: {} };
+              globalThis.exports = globalThis.module.exports;
+              const __lxDoHttp = (url, opts) => {
+                const rawResp = lx_host.httpRequest(JSON.stringify({
+                  url: String(url),
+                  method: (opts && opts.method) || 'GET',
+                  headers: (opts && opts.headers) || {},
+                  body: opts && opts.data !== undefined ? opts.data
+                    : (opts && opts.body !== undefined ? opts.body
+                    : (opts && opts.form !== undefined ? opts.form : null)),
+                }));
+                let parsed;
+                try {
+                  parsed = JSON.parse(rawResp);
+                } catch (e) {
+                  parsed = { error: 'Invalid HTTP bridge JSON', statusCode: 0, headers: {}, body: '' };
+                }
+                let body = parsed.body || '';
+                if (body && typeof body === 'string' && (body.trim().startsWith('{') || body.trim().startsWith('['))) {
+                  try { body = JSON.parse(body); } catch (_) {}
+                }
+                return { parsed, body };
+              };
+              const __axios = (cfgOrUrl, maybeCfg) => {
+                const cfg = typeof cfgOrUrl === 'string'
+                  ? Object.assign({ url: cfgOrUrl }, maybeCfg || {})
+                  : (cfgOrUrl || {});
+                let targetUrl = String(cfg.url || '');
+                if (cfg.params && typeof cfg.params === 'object') {
+                  const qs = Object.keys(cfg.params)
+                    .map(k => encodeURIComponent(k) + '=' + encodeURIComponent(cfg.params[k] == null ? '' : cfg.params[k]))
+                    .join('&');
+                  if (qs) targetUrl += (targetUrl.includes('?') ? '&' : '?') + qs;
+                }
+                const { parsed, body } = __lxDoHttp(targetUrl, cfg);
+                if (parsed.error) return Promise.reject(new Error(parsed.error));
+                return Promise.resolve({
+                  status: parsed.statusCode || 0,
+                  statusCode: parsed.statusCode || 0,
+                  headers: parsed.headers || {},
+                  data: body,
+                });
+              };
+              __axios.get = (url, cfg) => __axios(url, Object.assign({ method: 'GET' }, cfg || {}));
+              __axios.post = (url, data, cfg) => __axios(url, Object.assign({ method: 'POST', data }, cfg || {}));
+              __axios.put = (url, data, cfg) => __axios(url, Object.assign({ method: 'PUT', data }, cfg || {}));
+              __axios.request = (cfg) => __axios(cfg);
+              __axios.create = () => __axios;
+              __axios.default = __axios;
+              globalThis.require = (modName) => {
+                const name = String(modName || '');
+                if (name === 'axios' || name.includes('axios')) return __axios;
+                if (name === 'crypto-js' || name === 'crypto') {
+                  return {
+                    MD5: (s) => ({ toString: () => lx_host.md5(String(s)) }),
+                    createHash: () => {
+                      let buf = '';
+                      const h = {
+                        update: (x) => { buf += String(x); return h; },
+                        digest: () => lx_host.md5(buf),
+                      };
+                      return h;
+                    },
+                  };
+                }
+                return {};
+              };
               globalThis.lx = {
                 EVENT_NAMES,
                 version: '2.0.0',
@@ -384,31 +458,53 @@ public final class LxQuickJsRuntime implements Closeable {
               };
               globalThis.__lxDispatch = (payloadJson) => {
                 const payload = JSON.parse(payloadJson);
+                const finishOk = (val) => {
+                  const url = typeof val === 'string' ? val : (val && typeof val.url === 'string' ? val.url : '');
+                  if (url && url.length > 0) {
+                    lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: true, value: url }));
+                  } else {
+                    lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: false, value: '脚本未返回有效音频直链' }));
+                  }
+                };
+                const finishErr = (err) => {
+                  lx_host.complete(JSON.stringify({
+                    reqId: payload.reqId,
+                    ok: false,
+                    value: err && err.message ? err.message : String(err),
+                  }));
+                };
                 const handler = listeners[EVENT_NAMES.request];
-                if (!handler) {
-                  lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: false, value: '脚本未注册 request 监听器' }));
+                if (handler) {
+                  Promise.resolve()
+                    .then(() => handler({
+                      source: payload.source,
+                      action: payload.action,
+                      info: payload.info,
+                    }))
+                    .then(finishOk)
+                    .catch(finishErr);
                   return;
                 }
-                Promise.resolve()
-                  .then(() => handler({
-                    source: payload.source,
-                    action: payload.action,
-                    info: payload.info,
-                  }))
-                  .then((url) => {
-                    if (typeof url === 'string' && url.length > 0) {
-                      lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: true, value: url }));
-                    } else {
-                      lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: false, value: '脚本未返回有效音频直链' }));
-                    }
-                  })
-                  .catch((err) => {
-                    lx_host.complete(JSON.stringify({
-                      reqId: payload.reqId,
-                      ok: false,
-                      value: err && err.message ? err.message : String(err),
-                    }));
-                  });
+                // 兼容 MusicFree CommonJS 插件（module.exports.getMediaSource）
+                const mf = globalThis.module && globalThis.module.exports;
+                if (mf && typeof mf.getMediaSource === 'function') {
+                  const info = (payload.info && payload.info.musicInfo) || {};
+                  const quality = (payload.info && payload.info.type) || 'standard';
+                  const mfQuality = quality === 'flac' ? 'lossless' : (quality === '320k' ? 'high' : 'standard');
+                  Promise.resolve()
+                    .then(() => mf.getMediaSource({
+                      id: info.id,
+                      songmid: info.songmid,
+                      hash: info.hash,
+                      title: info.name,
+                      artist: info.singer,
+                      album: info.albumName,
+                    }, mfQuality))
+                    .then(finishOk)
+                    .catch(finishErr);
+                  return;
+                }
+                lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: false, value: '脚本未注册 request 监听器或 getMediaSource' }));
               };
             })();
             """;

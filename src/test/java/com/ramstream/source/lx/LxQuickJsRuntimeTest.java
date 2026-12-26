@@ -69,4 +69,28 @@ class LxQuickJsRuntimeTest {
             assertEquals("https://example.com/kg/HASH99.128k", kgUrl.toString());
         }
     }
+
+    @Test
+    void executesMusicFreeCommonJsPlugin() throws Exception {
+        String mfScript = """
+                const axios = require('axios');
+                module.exports = {
+                  platform: '网易云音乐',
+                  async getMediaSource(musicItem, quality) {
+                    if (!axios || typeof axios.get !== 'function') {
+                      throw new Error('axios shim missing');
+                    }
+                    return { url: `https://example.com/mf/${musicItem.id}/${quality}.flac` };
+                  }
+                };
+                """;
+        LxScriptEntry entry = new LxScriptEntry("mf-test", "MusicFreeMock", "1.0.0", "", "mf.js");
+        try (LxQuickJsRuntime runtime = new LxQuickJsRuntime(new OkHttpClient())) {
+            runtime.loadScript(entry, mfScript);
+            URI url = runtime.resolveMusicUrl(
+                    new OnlineTrack(OnlinePlatform.WY, "777", "Song", "Artist", "Album", 180_000, "", ""),
+                    "flac");
+            assertEquals("https://example.com/mf/777/lossless.flac", url.toString());
+        }
+    }
 }
