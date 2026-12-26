@@ -45,6 +45,15 @@ class SpwPlaybackHook(
     @Volatile
     private var hookHandle: HookHandle? = null
 
+    private val startHookHandles = mutableListOf<HookHandle>()
+    private val submitting = ThreadLocal.withInitial { false }
+
+    @Volatile
+    private var expectedStartId: String? = null
+
+    @Volatile
+    private var expectedStartDeadlineNanos: Long = 0L
+
     @Volatile
     private var closed = false
 
@@ -56,7 +65,10 @@ class SpwPlaybackHook(
 
     // 宿主反射句柄
     private lateinit var itemCtor: Constructor<*>
+    private lateinit var itemIdGetter: Method
     private lateinit var itemPathGetter: Method
+    private lateinit var playerCurrentGetter: Method
+    private lateinit var playerPlayMethod: Method
     private lateinit var controllerInstance: Any
     private lateinit var controllerServiceField: Field
     private lateinit var serviceGetPlayer: Method
@@ -96,6 +108,9 @@ class SpwPlaybackHook(
                 )
             }
             attachIfServiceReady()
+            if (hooks != null && startHookHandles.isEmpty()) {
+                installStartBindings(hooks)
+            }
             ready = true
             lastError = null
             logger.info { "SpwPlaybackHook installed (attached=${isAttached()})" }
@@ -147,8 +162,19 @@ class SpwPlaybackHook(
                     keyPath,
                 )
             }
-            controllerSetQueue.invoke(controllerInstance, items, startIndex.coerceIn(0, items.lastIndex))
-            controllerPlay.invoke(controllerInstance)
+            val safeStart = startIndex.coerceIn(0, items.lastIndex)
+            val targetId = "ramstream:${tracks[safeStart].id}"
+            armStartGate(targetId)
+            submitting.set(true)
+            try {
+                controllerSetQueue.invoke(controllerInstance, items, safeStart)
+                controllerPlay.invoke(controllerInstance)
+            } catch (ex: Throwable) {
+                cancelStartGate()
+                throw ex
+            } finally {
+                submitting.remove()
+            }
             lastError = null
             true
         }.getOrElse { error ->
@@ -168,7 +194,12 @@ class SpwPlaybackHook(
             String::class.java,
             String::class.java,
         )
+        itemIdGetter = itemClass.getMethod(ITEM_ID_GETTER)
         itemPathGetter = itemClass.getMethod(ITEM_PATH_GETTER)
+
+        val playerClass = loadHost(PLAYER_CLASS)
+        playerCurrentGetter = playerClass.getMethod(PLAYER_CURRENT_GETTER)
+        playerPlayMethod = playerClass.getMethod(PLAYER_PLAY_METHOD)
 
         val controllerClass = loadHost(CONTROLLER_CLASS)
         controllerInstance = controllerClass.getField("INSTANCE").get(null)
@@ -292,12 +323,113 @@ class SpwPlaybackHook(
     private fun safeKey(raw: String): String =
         raw.lowercase().replace(Regex("[^a-z0-9]"), "_").take(48).ifEmpty { "track" }
 
+    private fun armStartGate(id: String) {
+        expectedStartId = id
+        expectedStartDeadlineNanos = System.nanoTime() + 30_000_000_000L
+    }
+
+    private fun cancelStartGate() {
+        expectedStartId = null
+    }
+
+    private fun consumeStartGateIfMatched(id: String): Boolean {
+        val expected = expectedStartId ?: return false
+        if (System.nanoTime() > expectedStartDeadlineNanos || !authorized()) {
+            expectedStartId = null
+            return false
+        }
+        if (expected != id) return false
+        expectedStartId = null
+        return true
+    }
+
+    /**
+     * 对齐 Salt-Asmr-One 的 PlaybackStartBindings：
+     * 切歌时 setPlaybackQueue 会异步加载流，紧接着的 controller.play() 可能早于加载完成而被丢弃；
+     * 在宿主 loaded 回调（PiscesPlayer.\u07a3）里补发一次 play()，同时在任意用户手动控制前取消 gate。
+     */
+    private fun installStartBindings(hooks: HookRegistrar) {
+        try {
+            val playerClass = loadHost(PLAYER_CLASS)
+            playerClass.getDeclaredMethod(PLAYER_LOADED_METHOD)
+
+            startHookHandles.add(
+                hooks.hookMethod(
+                    PLAYER_CLASS,
+                    PLAYER_LOADED_METHOD,
+                    emptyList(),
+                    object : MethodHook() {
+                        override fun after(call: MethodHookParam) {
+                            if (closed || call.throwable != null) return
+                            runCatching {
+                                val player = call.thisObject ?: return
+                                val service = controllerServiceField.get(null) ?: return
+                                val activePlayer = serviceGetPlayer.invoke(service) ?: return
+                                if (player !== activePlayer) return
+                                val item = playerCurrentGetter.invoke(player) ?: return
+                                val id = itemIdGetter.invoke(item) as? String ?: return
+                                if (consumeStartGateIfMatched(id)) {
+                                    playerPlayMethod.invoke(player)
+                                }
+                            }.onFailure { cancelStartGate() }
+                        }
+                    },
+                ),
+            )
+
+            val cancelHook = object : MethodHook() {
+                override fun before(call: MethodHookParam) {
+                    if (!submitting.get()) {
+                        cancelStartGate()
+                    }
+                }
+            }
+            for (action in listOf(
+                "pause",
+                "stop",
+                "previous",
+                "next",
+                "play",
+                "releaseAudioEngine",
+                "clearPlaybackQueue",
+            )) {
+                startHookHandles.add(hooks.hookMethod(CONTROLLER_CLASS, action, emptyList(), cancelHook))
+            }
+            startHookHandles.add(
+                hooks.hookMethod(CONTROLLER_CLASS, "setPlaybackQueue", listOf("java.util.List", "int"), cancelHook),
+            )
+            startHookHandles.add(
+                hooks.hookMethod(CONTROLLER_CLASS, "addToPlay", listOf(ITEM_CLASS), cancelHook),
+            )
+            startHookHandles.add(
+                hooks.hookMethod(CONTROLLER_CLASS, "playMusicAt", listOf("int", "boolean"), cancelHook),
+            )
+            startHookHandles.add(hooks.hookMethod(CONTROLLER_CLASS, "seekTo", listOf("long"), cancelHook))
+            startHookHandles.add(hooks.hookMethod(CONTROLLER_CLASS, "seekToQueued", listOf("long"), cancelHook))
+            for (action in listOf(PLAYER_PAUSE_METHOD, PLAYER_STOP_METHOD)) {
+                startHookHandles.add(hooks.hookMethod(PLAYER_CLASS, action, emptyList(), cancelHook))
+            }
+            startHookHandles.add(hooks.hookMethod(PLAYER_CLASS, PLAYER_SEEK_METHOD, listOf("long"), cancelHook))
+        } catch (ex: Throwable) {
+            for (handle in startHookHandles) {
+                runCatching { handle.close() }
+            }
+            startHookHandles.clear()
+            logger.log(Level.WARNING, "Optional start bindings unavailable, using plain setPlaybackQueue/play", ex)
+        }
+    }
+
     @Synchronized
     override fun close() {
         if (closed) return
         closed = true
         ready = false
+        cancelStartGate()
         streamUrls.clear()
+        for (handle in startHookHandles) {
+            runCatching { handle.close() }
+        }
+        startHookHandles.clear()
         runCatching { hookHandle?.close() }
         hookHandle = null
         detachOverlays()
@@ -331,8 +463,15 @@ class SpwPlaybackHook(
     companion object {
         private const val SCHEME_PREFIX = "ramstream://media/"
         private const val ITEM_CLASS = "com.xuncorp.pisces.PiscesMediaItem"
+        private const val ITEM_ID_GETTER = "\u037f"
         private const val ITEM_PATH_GETTER = "\u052c"
         private const val PLAYER_CLASS = "com.xuncorp.pisces.PiscesPlayer"
+        private const val PLAYER_CURRENT_GETTER = "\u0796"
+        private const val PLAYER_PLAY_METHOD = "\u07fe"
+        private const val PLAYER_PAUSE_METHOD = "\u07ff"
+        private const val PLAYER_STOP_METHOD = "\u0860"
+        private const val PLAYER_SEEK_METHOD = "\u052a"
+        private const val PLAYER_LOADED_METHOD = "\u07a3"
         private const val ENGINE_CLASS = "com.xuncorp.pisces.\u0529"
         private const val CONTROLLER_CLASS = "com.xuncorp.voxzen.service.PlaybackController"
         private const val SERVICE_CLASS = "com.xuncorp.voxzen.service.PlaybackService"
