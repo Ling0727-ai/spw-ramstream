@@ -504,6 +504,78 @@ public final class LxQuickJsRuntime implements Closeable {
                     .catch(finishErr);
                   return;
                 }
+                // 兼容 BakaMusic v2 插件（module.exports = { manifest, handlers } -> handlers.media.resolve）
+                if (mf && mf.handlers && mf.handlers.media && typeof mf.handlers.media.resolve === 'function') {
+                  const info = (payload.info && payload.info.musicInfo) || {};
+                  const quality = (payload.info && payload.info.type) || '320k';
+                  const v2Quality = quality === 'flac' ? 'lossless' : (quality === '320k' ? 'high' : 'standard');
+                  const storage = new Map();
+                  const sdk = {
+                    http: {
+                      request: (req) => {
+                        const r = req || {};
+                        let targetUrl = String(r.url || '');
+                        if (r.params && typeof r.params === 'object') {
+                          const qs = Object.keys(r.params)
+                            .map(k => encodeURIComponent(k) + '=' + encodeURIComponent(r.params[k] == null ? '' : r.params[k]))
+                            .join('&');
+                          if (qs) targetUrl += (targetUrl.includes('?') ? '&' : '?') + qs;
+                        }
+                        const { parsed, body } = __lxDoHttp(targetUrl, r);
+                        if (parsed.error) return Promise.reject(new Error(parsed.error));
+                        const rawText = typeof parsed.body === 'string' ? parsed.body : JSON.stringify(body);
+                        return Promise.resolve({
+                          status: parsed.statusCode || 0,
+                          statusCode: parsed.statusCode || 0,
+                          ok: (parsed.statusCode || 0) >= 200 && (parsed.statusCode || 0) < 300,
+                          headers: parsed.headers || {},
+                          body: body,
+                          data: body,
+                          text: () => rawText,
+                          json: () => (typeof body === 'string' ? JSON.parse(body) : body),
+                        });
+                      },
+                    },
+                    bytes: {
+                      encode: (str, enc) => {
+                        const e = String(enc || 'utf8').toLowerCase();
+                        return e === 'base64' ? lx_host.base64Decode(String(str)) : String(str);
+                      },
+                      decode: (data, enc) => {
+                        const e = String(enc || 'utf8').toLowerCase();
+                        return e === 'base64' ? lx_host.base64Encode(String(data)) : String(data);
+                      },
+                    },
+                    crypto: {
+                      hash: (alg, data) => lx_host.md5(String(data)),
+                      randomBytes: (size) => lx_host.randomHex(Number(size) || 16),
+                    },
+                    storage: {
+                      get: (k) => (storage.has(k) ? storage.get(k) : null),
+                      set: (k, v) => { storage.set(k, v); },
+                      remove: (k) => { storage.delete(k); },
+                    },
+                    settings: {},
+                    log: { info: () => {}, error: () => {}, warn: () => {} },
+                  };
+                  const entity = {
+                    id: String(info.id || info.songmid || info.hash || ''),
+                    songmid: String(info.songmid || info.id || ''),
+                    hash: String(info.hash || info.id || ''),
+                    title: String(info.name || ''),
+                    name: String(info.name || ''),
+                    artists: info.singer ? String(info.singer).split(/\\s*\\/\\s*/).map(n => ({ name: n })) : [],
+                    album: info.albumName ? { name: String(info.albumName), id: String(info.albumId || '') } : undefined,
+                  };
+                  const prepared = typeof mf.handlers.media.prepare === 'function'
+                    ? mf.handlers.media.prepare({ entity, quality: v2Quality })
+                    : { sourceId: mf.manifest && mf.manifest.sourceId, id: entity.id, quality: v2Quality, raw: entity };
+                  Promise.resolve()
+                    .then(() => mf.handlers.media.resolve(prepared, sdk))
+                    .then(finishOk)
+                    .catch(finishErr);
+                  return;
+                }
                 lx_host.complete(JSON.stringify({ reqId: payload.reqId, ok: false, value: '脚本未注册 request 监听器或 getMediaSource' }));
               };
             })();
