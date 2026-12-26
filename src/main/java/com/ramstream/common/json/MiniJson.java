@@ -52,7 +52,15 @@ public final class MiniJson {
             sb.append("null");
         } else if (value instanceof String s) {
             writeString(sb, s);
-        } else if (value instanceof Boolean || value instanceof Number) {
+        } else if (value instanceof Boolean) {
+            sb.append(value);
+        } else if (value instanceof Double d) {
+            if (Double.isFinite(d) && Math.rint(d) == d && d >= -9007199254740992.0 && d <= 9007199254740992.0) {
+                sb.append(d.longValue());
+            } else {
+                sb.append(d);
+            }
+        } else if (value instanceof Number) {
             sb.append(value);
         } else if (value instanceof Map<?, ?> map) {
             sb.append('{');

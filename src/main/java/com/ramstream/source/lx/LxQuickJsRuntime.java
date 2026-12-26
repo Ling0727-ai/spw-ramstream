@@ -614,6 +614,20 @@ public final class LxQuickJsRuntime implements Closeable {
                 };
                 globalThis.clearTimeout = (id) => { __timers.delete(id); };
               }
+              // 确保 crypto.getRandomValues 返回真实随机字节（防止 nonce 退化为全 0）
+              if (typeof globalThis.crypto !== 'object' || globalThis.crypto === null) {
+                globalThis.crypto = {};
+              }
+              if (typeof globalThis.crypto.getRandomValues !== 'function') {
+                globalThis.crypto.getRandomValues = (arr) => {
+                  if (!arr || !arr.length) return arr;
+                  const hex = lx_host.randomHex(arr.length);
+                  for (let i = 0; i < arr.length; i++) {
+                    arr[i] = parseInt(hex.substr(i * 2, 2), 16) || 0;
+                  }
+                  return arr;
+                };
+              }
               const request = (url, options, callback) => {
                 const opts = typeof options === 'function' ? {} : (options || {});
                 const cb = typeof options === 'function' ? options : callback;
@@ -637,11 +651,16 @@ public final class LxQuickJsRuntime implements Closeable {
                 }
                 const run = () => {
                   if (cancelled) return;
+                  const isJsonCt = String(reqHeaders['Content-Type'] || reqHeaders['content-type'] || '')
+                    .toLowerCase().includes('application/json');
+                  const serializedBody = (reqBody && typeof reqBody === 'object' && !reqBody.__lxBuf && isJsonCt)
+                    ? JSON.stringify(reqBody)
+                    : (reqBody !== undefined ? reqBody : null);
                   const rawResp = lx_host.httpRequest(JSON.stringify({
                     url: String(url),
                     method: opts.method || 'GET',
                     headers: reqHeaders,
-                    body: reqBody !== undefined ? reqBody : null,
+                    body: serializedBody,
                   }));
                   if (cancelled) return;
                   let parsed;
