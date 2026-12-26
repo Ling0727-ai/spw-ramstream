@@ -85,28 +85,50 @@ public final class SpwMetadataPresenter {
             ensureInitialized();
         } catch (Throwable ex) {
             unavailable = true;
+            logDiag("INIT_FAIL " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
             LOGGER.log(Level.WARNING, "SpwMetadataPresenter unavailable on this SPW build", ex);
             return false;
         }
         if (!initialized) {
+            logDiag("INIT_DEFERRED service=null");
             return false;
         }
         boolean appliedAny = false;
-        if (coverBytes != null && coverBytes.length > 0) {
+        int coverLen = coverBytes == null ? 0 : coverBytes.length;
+        int lyricsLen = lyricsText == null ? 0 : lyricsText.length();
+        if (coverLen > 0) {
             try {
                 applyCover(coverBytes);
                 appliedAny = true;
             } catch (Throwable ex) {
+                logDiag("COVER_FAIL len=" + coverLen + " " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
                 LOGGER.log(Level.FINE, "Failed to apply cover to SPW", ex);
             }
         }
         try {
             applyLyrics(lyricsText);
             appliedAny = true;
+            logDiag("APPLY_OK coverLen=" + coverLen + " lyricsLen=" + lyricsLen);
         } catch (Throwable ex) {
+            logDiag("LYRICS_FAIL len=" + lyricsLen + " " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
             LOGGER.log(Level.FINE, "Failed to apply lyrics to SPW", ex);
         }
         return appliedAny;
+    }
+
+    public static void logDiag(String message) {
+        try {
+            Path logPath = Path.of(System.getProperty("user.home"), ".spw-ramstream", "metadata.log");
+            Files.createDirectories(logPath.getParent());
+            String line = java.time.Instant.now() + " " + message + "\n";
+            Files.writeString(
+                    logPath,
+                    line,
+                    java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+        }
     }
 
     public void clearOwned() {
@@ -290,6 +312,7 @@ public final class SpwMetadataPresenter {
             skiaBitmapType = loadHost(SKIA_BITMAP_CLASS);
 
             initialized = true;
+            logDiag("INIT_OK emitter=" + emitterType.getName() + " doc=" + docType.getName());
             LOGGER.info("SpwMetadataPresenter initialized for SPW native lyrics & covers");
         }
     }

@@ -98,6 +98,11 @@ class SpwHookBridge(
         return hook.playQueue(tracks, startIndex)
     }
 
+    fun appendQueueInSpw(tracks: List<SpwPlaybackHook.QueueTrack>): Boolean {
+        val hook = playbackHook ?: return false
+        return hook.appendToQueue(tracks)
+    }
+
     fun publishMetadata(coverBytes: ByteArray?, lyrics: String?): Boolean {
         val presenter = metadataPresenter ?: return false
         return presenter.publish(coverBytes, lyrics)

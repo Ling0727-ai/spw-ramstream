@@ -66,6 +66,7 @@ interface NativePageBackend {
     fun browse(sourceId: String, path: String): List<RemoteEntry>
     fun playSingle(sourceId: String, entry: RemoteEntry): Boolean
     fun playDirectory(sourceId: String, entries: List<RemoteEntry>, startIndex: Int): Boolean
+    fun appendDirectory(sourceId: String, entries: List<RemoteEntry>): Boolean = false
     fun cacheStats(): CacheStats
     fun maxMemoryBytes(): Long
     fun openWebConfig()
@@ -80,6 +81,7 @@ interface NativePageBackend {
     fun searchOnline(platform: OnlinePlatform?, keyword: String): List<OnlineTrack> = emptyList()
     fun fetchChart(chartId: String): List<OnlineTrack> = emptyList()
     fun playOnlineTrack(track: OnlineTrack, quality: String): Boolean = false
+    fun appendOnlineTrack(track: OnlineTrack, quality: String): Boolean = false
 }
 
 /**
@@ -323,12 +325,22 @@ fun RamStreamNativePage(backend: NativePageBackend) {
             }
             val audioFiles = entries.filter { !it.directory() }
             if (audioFiles.isNotEmpty() && selectedSourceId != null) {
-                ActionPill("播放全部 (${audioFiles.size})", Accent, Color.White) {
-                    val sid = selectedSourceId ?: return@ActionPill
-                    statusText = "正在将当前目录加入 SPW 原生队列..."
-                    ioExecutor.submit {
-                        val ok = backend.playDirectory(sid, audioFiles, 0)
-                        statusText = if (ok) "已送入 SPW 原生队列（${audioFiles.size} 首）" else "入队失败，请确认播放引擎就绪"
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ActionPill("追加全部 (${audioFiles.size})", ItemBg, TextPrimary) {
+                        val sid = selectedSourceId ?: return@ActionPill
+                        statusText = "正在批量追加到 SPW 当前播放列表..."
+                        ioExecutor.submit {
+                            val ok = backend.appendDirectory(sid, audioFiles)
+                            statusText = if (ok) "已追加 ${audioFiles.size} 首到 SPW 播放列表" else "追加失败，请确认播放引擎就绪"
+                        }
+                    }
+                    ActionPill("播放全部 (${audioFiles.size})", Accent, Color.White) {
+                        val sid = selectedSourceId ?: return@ActionPill
+                        statusText = "正在将当前目录加入 SPW 原生队列..."
+                        ioExecutor.submit {
+                            val ok = backend.playDirectory(sid, audioFiles, 0)
+                            statusText = if (ok) "已送入 SPW 原生队列（${audioFiles.size} 首）" else "入队失败，请确认播放引擎就绪"
+                        }
                     }
                 }
             }
@@ -402,6 +414,16 @@ fun RamStreamNativePage(backend: NativePageBackend) {
                             if (entry.directory()) "目录" else formatSize(entry.contentLength()),
                             style = TextStyle(color = TextMuted, fontSize = 12.sp),
                         )
+                        if (!entry.directory()) {
+                            Spacer(Modifier.width(8.dp))
+                            ActionPill("+", Color(0x33FFFFFF), TextPrimary) {
+                                val sid = selectedSourceId ?: return@ActionPill
+                                ioExecutor.submit {
+                                    val ok = backend.appendDirectory(sid, listOf(entry))
+                                    statusText = if (ok) "已追加到播放列表：${entry.name()}" else "追加失败：${entry.name()}"
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -643,7 +665,31 @@ private fun OnlineSearchPanel(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(DangerBg).padding(8.dp),
             )
         } else {
-            BasicText(status, style = TextStyle(color = TextMuted, fontSize = 12.sp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(status, style = TextStyle(color = TextMuted, fontSize = 12.sp), modifier = Modifier.weight(1f))
+                if (results.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    ActionPill("批量加入全部 (${results.size})", ItemBg, TextPrimary) {
+                        val snapshot = results.toList()
+                        error = null
+                        status = "正在批量解析并加入 0/${snapshot.size} ..."
+                        ioExecutor.submit {
+                            var added = 0
+                            for ((idx, track) in snapshot.withIndex()) {
+                                val ok = runCatching { backend.appendOnlineTrack(track, quality) }.getOrDefault(false)
+                                if (ok) added++
+                                status = "正在批量解析并加入 $added/${idx + 1}（共 ${snapshot.size} 首）..."
+                            }
+                            refreshScripts()
+                            status = "批量加入完成：成功 $added/${snapshot.size} 首"
+                        }
+                    }
+                }
+            }
         }
 
         val resultsListState = rememberLazyListState()
@@ -699,6 +745,23 @@ private fun OnlineSearchPanel(
                             track.platform().displayName(),
                             style = TextStyle(color = Accent, fontSize = 12.sp),
                         )
+                        Spacer(Modifier.width(8.dp))
+                        ActionPill("+", Color(0x33FFFFFF), TextPrimary) {
+                            error = null
+                            status = "正在加入播放列表：${track.title()}..."
+                            ioExecutor.submit {
+                                runCatching { backend.appendOnlineTrack(track, quality) }
+                                    .onSuccess { ok ->
+                                        refreshScripts()
+                                        status = if (ok) "已加入播放列表：${track.title()}" else "加入失败：${track.title()}"
+                                    }
+                                    .onFailure { err ->
+                                        refreshScripts()
+                                        error = err.message ?: err.javaClass.simpleName
+                                        status = "加入失败"
+                                    }
+                            }
+                        }
                     }
                 }
             }

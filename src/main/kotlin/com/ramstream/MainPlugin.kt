@@ -10,6 +10,7 @@ import com.ramstream.common.config.SourceConfigTemplate
 import com.ramstream.common.logging.SensitiveRedactor
 import com.ramstream.metadata.RangeTagParser
 import com.ramstream.playback.hook.SpwHookBridge
+import com.ramstream.playback.hook.SpwMetadataPresenter
 import com.ramstream.playback.hook.SpwPlaybackHook
 import com.ramstream.playback.hook.nativeui.NativePageBackend
 import com.ramstream.playback.preload.PreloadService
@@ -162,9 +163,13 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 if (metadataGeneration.get() != gen) return@submit
                 runCatching {
                     val (cover, lyrics) = loader()
+                    SpwMetadataPresenter.logDiag(
+                        "FETCH id=$stableId coverLen=${cover?.size ?: 0} lyricsLen=${lyrics.length}",
+                    )
                     if (metadataGeneration.get() != gen) return@submit
                     bridgeRef.publishMetadata(cover, lyrics)
                 }.onFailure { err ->
+                    SpwMetadataPresenter.logDiag("FETCH_FAIL id=$stableId ${err.javaClass.simpleName}: ${err.message}")
                     logger.log(Level.FINE, "Failed to load/publish track metadata for $stableId", err)
                 }
             }
@@ -264,6 +269,43 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 return ok
             }
 
+            override fun appendDirectory(sourceId: String, entries: List<RemoteEntry>): Boolean {
+                val src = store.findById(sourceId) ?: return false
+                val queueTracks = entries.map { entry ->
+                    val stableId = "${src.id()}:${entry.path()}"
+                    val lazySource = LazyRemoteAudioSource(
+                        stableId,
+                        entry.name(),
+                        entry.contentType(),
+                        entry.contentLength(),
+                    ) {
+                        if (src.type() == "webdav") {
+                            getWebDav(src).openAudio(entry)
+                        } else {
+                            getSmb(src).openAudio(entry)
+                        }
+                    }
+                    val cached = CachingAudioSource(lazySource, cache, false)
+                    val url = server.registerSource(cached)
+                    registerMetadataLoader(stableId) {
+                        val sidecarLyrics = readSidecarLrc(src, entry)
+                        val parsed = runCatching { tagParser.parse(cached) }.getOrNull()
+                        val lyrics = sidecarLyrics.ifBlank { parsed?.lyrics().orEmpty() }
+                        val cover = parsed?.coverBytes()
+                        cover to lyrics
+                    }
+                    SpwPlaybackHook.QueueTrack(
+                        id = stableId,
+                        title = entry.name().substringBeforeLast('.'),
+                        artist = "",
+                        album = "",
+                        loopbackUrl = url,
+                    )
+                }
+                if (queueTracks.isEmpty()) return false
+                return bridgeRef.appendQueueInSpw(queueTracks)
+            }
+
             override fun cacheStats(): CacheStats = cache.stats()
             override fun maxMemoryBytes(): Long = cache.maxMemoryBytes()
             override fun openWebConfig() = openInBrowser(uiUrl)
@@ -342,6 +384,43 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                     dispatchMetadata(track.stableId())
                 }
                 return ok
+            }
+
+            override fun appendOnlineTrack(track: OnlineTrack, quality: String): Boolean {
+                val allScripts = lxStore.loadAll()
+                val preferred = when (track.platform()) {
+                    OnlinePlatform.WY -> allScripts.firstOrNull { it.name().contains("网易") || it.name().contains("wy", ignoreCase = true) }
+                    OnlinePlatform.TX -> allScripts.firstOrNull { it.name().contains("QQ", ignoreCase = true) || it.name().contains("tx", ignoreCase = true) }
+                    OnlinePlatform.KG -> allScripts.firstOrNull { it.name().contains("酷狗") || it.name().contains("kg", ignoreCase = true) }
+                }
+                if (preferred != null && quickJs.activeScript()?.id() != preferred.id()) {
+                    quickJs.loadScript(preferred, lxStore.readScriptContent(preferred))
+                }
+                val resolvedUri = quickJs.resolveMusicUrl(track, quality)
+                val remote = HttpSourceFactory.open(
+                    track.stableId(),
+                    "${track.title()}.$quality",
+                    resolvedUri,
+                    searchClient.httpClient(),
+                    null,
+                )
+                val cached = CachingAudioSource(remote, cache, false)
+                val loopbackUrl = server.registerSource(cached)
+                registerMetadataLoader(track.stableId()) {
+                    val meta = onlineMetaClient.fetch(track)
+                    meta.coverBytes() to meta.lyrics()
+                }
+                return bridgeRef.appendQueueInSpw(
+                    listOf(
+                        SpwPlaybackHook.QueueTrack(
+                            id = track.stableId(),
+                            title = track.title(),
+                            artist = track.artist(),
+                            album = track.album(),
+                            loopbackUrl = loopbackUrl,
+                        ),
+                    ),
+                )
             }
         }
 

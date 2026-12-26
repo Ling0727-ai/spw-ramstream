@@ -74,6 +74,7 @@ class SpwPlaybackHook(
     private lateinit var controllerServiceField: Field
     private lateinit var serviceGetPlayer: Method
     private lateinit var controllerSetQueue: Method
+    private lateinit var controllerAddToPlay: Method
     private lateinit var controllerPlay: Method
     private lateinit var engineClass: Class<*>
     private lateinit var resultBoxImpl: Method
@@ -185,6 +186,40 @@ class SpwPlaybackHook(
         }
     }
 
+    /**
+     * 将曲目批量追加到当前 Salt Player 播放列表（不清空队列、不打断当前播放）。
+     */
+    @Synchronized
+    fun appendToQueue(tracks: List<QueueTrack>): Boolean {
+        if (tracks.isEmpty() || !isReady()) return false
+        return runCatching {
+            attachIfServiceReady()
+            if (!isAttached()) {
+                lastError = "Host playback engine not initialized yet"
+                return false
+            }
+            for ((idx, track) in tracks.withIndex()) {
+                val keyPath = "$SCHEME_PREFIX${safeKey(track.id)}_${System.nanoTime()}_$idx"
+                streamUrls[keyPath] = track.loopbackUrl
+                val item = itemCtor.newInstance(
+                    "ramstream:${track.id}",
+                    track.title.ifBlank { track.id },
+                    track.artist,
+                    track.album,
+                    track.artist,
+                    keyPath,
+                )
+                controllerAddToPlay.invoke(controllerInstance, item)
+            }
+            lastError = null
+            true
+        }.getOrElse { error ->
+            lastError = "${error.javaClass.simpleName}: ${error.message}"
+            logger.log(Level.WARNING, "Failed to append tracks to SPW native queue", error)
+            false
+        }
+    }
+
     private fun resolveHostAbi() {
         val itemClass = loadHost(ITEM_CLASS)
         itemCtor = itemClass.getConstructor(
@@ -206,6 +241,7 @@ class SpwPlaybackHook(
         controllerInstance = controllerClass.getField("INSTANCE").get(null)
         controllerServiceField = controllerClass.getDeclaredField("service").apply { trySetAccessible() }
         controllerSetQueue = controllerClass.getMethod("setPlaybackQueue", List::class.java, Int::class.javaPrimitiveType)
+        controllerAddToPlay = controllerClass.getMethod("addToPlay", itemClass)
         controllerPlay = controllerClass.getMethod("play")
 
         val serviceSuper = loadHost(SERVICE_SUPER_CLASS)
