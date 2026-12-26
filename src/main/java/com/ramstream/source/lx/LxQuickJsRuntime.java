@@ -59,7 +59,16 @@ public final class LxQuickJsRuntime implements Closeable {
     private Runner runner;
     private volatile LxScriptEntry activeScript;
     private volatile String supportedSourcesSummary = "";
+    private volatile boolean debugHttpEnabled;
     private volatile boolean closed;
+
+    public void setDebugHttpEnabled(boolean enabled) {
+        this.debugHttpEnabled = enabled;
+    }
+
+    public boolean isDebugHttpEnabled() {
+        return debugHttpEnabled;
+    }
 
     public LxQuickJsRuntime(OkHttpClient httpClient) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
@@ -274,7 +283,7 @@ public final class LxQuickJsRuntime implements Closeable {
                 if (mediaType == null) {
                     mediaType = JSON_MEDIA;
                 }
-                byte[] bodyBytes;
+                byte[] bodyBytes = new byte[0];
                 if (bodyObj instanceof Map<?, ?> bm && Boolean.TRUE.equals(bm.get("__lxBuf"))) {
                     bodyBytes = Base64.getDecoder().decode(str(bm.get("b64")));
                 } else if (bodyObj instanceof Map<?, ?> bm && contentType.toLowerCase().contains("x-www-form-urlencoded")) {
@@ -296,8 +305,19 @@ public final class LxQuickJsRuntime implements Closeable {
                             : (bodyObj instanceof String s ? s : MiniJson.stringify(bodyObj));
                     bodyBytes = bodyStr.getBytes(StandardCharsets.UTF_8);
                 }
+                if (debugHttpEnabled) {
+                    appendDebugPacketLog(
+                            "REQ",
+                            method,
+                            url,
+                            String.valueOf(headersObj),
+                            new String(bodyBytes, StandardCharsets.UTF_8));
+                }
                 builder.method(method.toUpperCase(), RequestBody.create(bodyBytes, mediaType));
             } else {
+                if (debugHttpEnabled) {
+                    appendDebugPacketLog("REQ", method, url, String.valueOf(headersObj), "");
+                }
                 builder.method(method.toUpperCase(), null);
             }
 
@@ -312,10 +332,34 @@ public final class LxQuickJsRuntime implements Closeable {
                 result.put("statusCode", response.code());
                 result.put("headers", respHeaders);
                 result.put("body", bodyText);
+                if (debugHttpEnabled) {
+                    appendDebugPacketLog(
+                            "RESP " + response.code(),
+                            method,
+                            url,
+                            String.valueOf(respHeaders),
+                            bodyText);
+                }
                 String bodyKind = bodyObj == null ? "null" : bodyObj.getClass().getSimpleName();
-                String bodyKeys = bodyObj instanceof Map<?, ?> bm
-                        ? String.valueOf(bm.keySet().stream().limit(10).toList())
-                        : "[]";
+                String bodyKeys = "[]";
+                if (bodyObj instanceof Map<?, ?> bm) {
+                    StringBuilder sk = new StringBuilder("[");
+                    int count = 0;
+                    for (Map.Entry<?, ?> entry : bm.entrySet()) {
+                        if (count++ >= 10) {
+                            break;
+                        }
+                        if (count > 1) {
+                            sk.append(", ");
+                        }
+                        Object val = entry.getValue();
+                        String desc = val == null
+                                ? "null"
+                                : (val instanceof String s ? "String(" + s.length() + ")" : val.getClass().getSimpleName());
+                        sk.append(entry.getKey()).append(':').append(desc);
+                    }
+                    bodyKeys = sk.append(']').toString();
+                }
                 String reqKeys = headersObj instanceof Map<?, ?> hm ? String.valueOf(hm.keySet()) : "[]";
                 String reqCt = "";
                 if (headersObj instanceof Map<?, ?> hm) {
@@ -342,6 +386,26 @@ public final class LxQuickJsRuntime implements Closeable {
             appendDiagLog("ERR", reqJson, 0, 0, errMsg);
         }
         return MiniJson.stringify(result);
+    }
+
+    private static void appendDebugPacketLog(
+            String phase, String method, String url, String headers, String body) {
+        try {
+            java.nio.file.Path logPath = java.nio.file.Path.of(
+                    System.getProperty("user.home"), ".spw-ramstream", "lx-http-debug.log");
+            java.nio.file.Files.createDirectories(logPath.getParent());
+            String truncatedBody = body.length() > 4096 ? body.substring(0, 4096) + "...(truncated)" : body;
+            String block = "=== " + java.time.Instant.now() + " [" + phase + "] " + method + " " + url + " ===\n"
+                    + "Headers: " + headers + "\n"
+                    + "Body: " + truncatedBody + "\n\n";
+            java.nio.file.Files.writeString(
+                    logPath,
+                    block,
+                    StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+        }
     }
 
     private static void appendDiagLog(String method, String urlOrRaw, int status, int bodyLen, String err) {

@@ -17,6 +17,13 @@
           "title": "启动 SPW 时自动打开控制台",
           "summary": "每次插件启动时自动弹出本机 Web 管理控制台",
           "default_value": false
+        },
+        {
+          "type": "switch",
+          "key": "lx.debug_http",
+          "title": "LX 调试抓包日志",
+          "summary": "仅排障时开启：将 LX 请求/响应明文写入 ~/.spw-ramstream/lx-http-debug.log（默认关闭，注意勿外传日志）",
+          "default_value": false
         }
       ]
     },

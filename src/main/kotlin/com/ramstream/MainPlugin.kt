@@ -89,6 +89,7 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             proxyServer?.managementUiUrl()?.let { openInBrowser(it) }
         }
         lastOpenConsoleFlag = openNow
+        lxRuntime?.setDebugHttpEnabled(helper.get("lx.debug_http", false))
     }
 
     override fun start() {
@@ -303,6 +304,7 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             configManager = manager
             val config = manager.getConfig()
             lastOpenConsoleFlag = config.get("ui.open_console", false)
+            lxRuntime?.setDebugHttpEnabled(config.get("lx.debug_http", false))
             manager.addConfigChangeListener(configListener)
             if (config.get("ui.auto_open_on_start", false)) {
                 openInBrowser(uiUrl)
