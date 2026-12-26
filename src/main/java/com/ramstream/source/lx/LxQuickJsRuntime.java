@@ -197,9 +197,18 @@ public final class LxQuickJsRuntime implements Closeable {
                 })
                 .addStringToString("base64Encode", text ->
                         Base64.getEncoder().encodeToString((text == null ? "" : text).getBytes(StandardCharsets.UTF_8)))
+                .addStringToString("base64EncodeLatin1", text ->
+                        Base64.getEncoder().encodeToString((text == null ? "" : text).getBytes(StandardCharsets.ISO_8859_1)))
                 .addStringToString("base64Decode", b64 -> {
                     try {
                         return new String(Base64.getDecoder().decode(b64 == null ? "" : b64), StandardCharsets.UTF_8);
+                    } catch (IllegalArgumentException ex) {
+                        return "";
+                    }
+                })
+                .addStringToString("base64DecodeLatin1", b64 -> {
+                    try {
+                        return new String(Base64.getDecoder().decode(b64 == null ? "" : b64), StandardCharsets.ISO_8859_1);
                     } catch (IllegalArgumentException ex) {
                         return "";
                     }
@@ -258,8 +267,29 @@ public final class LxQuickJsRuntime implements Closeable {
                 if (mediaType == null) {
                     mediaType = JSON_MEDIA;
                 }
-                String bodyStr = bodyObj == null ? "" : (bodyObj instanceof String s ? s : MiniJson.stringify(bodyObj));
-                builder.method(method.toUpperCase(), RequestBody.create(bodyStr, mediaType));
+                byte[] bodyBytes;
+                if (bodyObj instanceof Map<?, ?> bm && Boolean.TRUE.equals(bm.get("__lxBuf"))) {
+                    bodyBytes = Base64.getDecoder().decode(str(bm.get("b64")));
+                } else if (bodyObj instanceof Map<?, ?> bm && contentType.toLowerCase().contains("x-www-form-urlencoded")) {
+                    StringBuilder form = new StringBuilder();
+                    for (Map.Entry<?, ?> entry : bm.entrySet()) {
+                        if (form.length() > 0) {
+                            form.append('&');
+                        }
+                        form.append(java.net.URLEncoder.encode(String.valueOf(entry.getKey()), StandardCharsets.UTF_8))
+                                .append('=')
+                                .append(java.net.URLEncoder.encode(
+                                        entry.getValue() == null ? "" : String.valueOf(entry.getValue()),
+                                        StandardCharsets.UTF_8));
+                    }
+                    bodyBytes = form.toString().getBytes(StandardCharsets.UTF_8);
+                } else {
+                    String bodyStr = bodyObj == null
+                            ? ""
+                            : (bodyObj instanceof String s ? s : MiniJson.stringify(bodyObj));
+                    bodyBytes = bodyStr.getBytes(StandardCharsets.UTF_8);
+                }
+                builder.method(method.toUpperCase(), RequestBody.create(bodyBytes, mediaType));
             } else {
                 builder.method(method.toUpperCase(), null);
             }
@@ -275,7 +305,26 @@ public final class LxQuickJsRuntime implements Closeable {
                 result.put("statusCode", response.code());
                 result.put("headers", respHeaders);
                 result.put("body", bodyText);
-                appendDiagLog(method, url, response.code(), bodyText.length(), null);
+                String bodyKind = bodyObj == null ? "null" : bodyObj.getClass().getSimpleName();
+                String bodyKeys = bodyObj instanceof Map<?, ?> bm
+                        ? String.valueOf(bm.keySet().stream().limit(10).toList())
+                        : "[]";
+                String reqKeys = headersObj instanceof Map<?, ?> hm ? String.valueOf(hm.keySet()) : "[]";
+                String reqCt = "";
+                if (headersObj instanceof Map<?, ?> hm) {
+                    Object ctVal = hm.get("Content-Type");
+                    if (ctVal == null) {
+                        ctVal = hm.get("content-type");
+                    }
+                    reqCt = ctVal == null ? "" : String.valueOf(ctVal);
+                }
+                appendDiagLog(
+                        method,
+                        url,
+                        response.code(),
+                        bodyText.length(),
+                        "reqBodyKind=" + bodyKind + " reqBodyKeys=" + bodyKeys
+                                + " reqCt=" + reqCt + " reqHeaders=" + reqKeys);
             }
         } catch (Throwable ex) {
             String errMsg = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
@@ -452,6 +501,9 @@ public final class LxQuickJsRuntime implements Closeable {
                 let cancelled = false;
                 const reqHeaders = Object.assign({}, opts.headers || {});
                 let reqBody = opts.body;
+                if (reqBody === undefined && opts.json !== undefined && typeof opts.json === 'object') {
+                  reqBody = opts.json;
+                }
                 if (reqBody === undefined && opts.form !== undefined) {
                   if (typeof opts.form === 'object' && opts.form !== null) {
                     reqBody = Object.keys(opts.form)
@@ -500,26 +552,45 @@ public final class LxQuickJsRuntime implements Closeable {
                 Promise.resolve().then(run);
                 return () => { cancelled = true; };
               };
+              const __makeBuf = (b64) => ({
+                __lxBuf: true,
+                b64: String(b64 || ''),
+                get length() {
+                  const s = this.b64;
+                  if (!s) return 0;
+                  const pad = s.endsWith('==') ? 2 : (s.endsWith('=') ? 1 : 0);
+                  return Math.max(0, Math.floor((s.length * 3) / 4) - pad);
+                },
+                toString(enc) {
+                  return utils.buffer.bufToString(this, enc || 'utf8');
+                },
+              });
               const __toB64 = (input, enc) => {
                 if (input && typeof input === 'object' && input.__lxBuf) return input.b64;
-                if (Array.isArray(input)) {
-                  const s = input.map(n => String.fromCharCode(n & 0xff)).join('');
-                  return lx_host.base64Encode(s);
+                if (Array.isArray(input) || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(input))) {
+                  const bytes = Array.isArray(input)
+                    ? input
+                    : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+                  let s = '';
+                  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i] & 0xff);
+                  return lx_host.base64EncodeLatin1(s);
                 }
                 const e = String(enc || 'utf8').toLowerCase();
                 const str = String(input == null ? '' : input);
                 if (e === 'base64') return str;
                 if (e === 'hex') return lx_host.base64EncodeFromHex(str);
+                if (e === 'latin1' || e === 'binary') return lx_host.base64EncodeLatin1(str);
                 return lx_host.base64Encode(str);
               };
               const utils = {
                 buffer: {
-                  from: (data, enc) => ({ __lxBuf: true, b64: __toB64(data, enc) }),
+                  from: (data, enc) => __makeBuf(__toB64(data, enc)),
                   bufToString: (buf, enc) => {
                     const b64 = __toB64(buf, 'base64');
                     const e = String(enc || 'utf8').toLowerCase();
                     if (e === 'base64') return b64;
                     if (e === 'hex') return lx_host.hexEncodeFromBase64(b64);
+                    if (e === 'latin1' || e === 'binary') return lx_host.base64DecodeLatin1(b64);
                     return lx_host.base64Decode(b64);
                   },
                 },
@@ -527,7 +598,7 @@ public final class LxQuickJsRuntime implements Closeable {
                   md5: (str) => lx_host.md5(String(str)),
                   randomBytes: (size) => {
                     const hex = lx_host.randomHex(Number(size) || 16);
-                    return { __lxBuf: true, b64: lx_host.base64EncodeFromHex(hex) };
+                    return __makeBuf(lx_host.base64EncodeFromHex(hex));
                   },
                   aesEncrypt: (buffer, mode, key, iv) => {
                     const outB64 = lx_host.aesEncrypt(JSON.stringify({
@@ -536,14 +607,14 @@ public final class LxQuickJsRuntime implements Closeable {
                       key: __toB64(key, 'utf8'),
                       iv: iv != null ? __toB64(iv, 'utf8') : '',
                     }));
-                    return { __lxBuf: true, b64: outB64 };
+                    return __makeBuf(outB64);
                   },
                   rsaEncrypt: (buffer, key) => {
                     const outB64 = lx_host.rsaEncrypt(JSON.stringify({
                       data: __toB64(buffer, 'utf8'),
                       key: String(key || ''),
                     }));
-                    return { __lxBuf: true, b64: outB64 };
+                    return __makeBuf(outB64);
                   },
                 },
               };
