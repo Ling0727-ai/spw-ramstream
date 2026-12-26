@@ -224,8 +224,20 @@ public final class LxQuickJsRuntime implements Closeable {
             }
             Object bodyObj = req.get("body");
             if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method)) {
+                String contentType = "";
+                if (headersObj instanceof Map<?, ?> headers) {
+                    for (Map.Entry<?, ?> entry : headers.entrySet()) {
+                        if (entry.getKey() != null && "content-type".equalsIgnoreCase(String.valueOf(entry.getKey()))) {
+                            contentType = entry.getValue() == null ? "" : String.valueOf(entry.getValue());
+                        }
+                    }
+                }
+                MediaType mediaType = contentType.isBlank() ? JSON_MEDIA : MediaType.parse(contentType);
+                if (mediaType == null) {
+                    mediaType = JSON_MEDIA;
+                }
                 String bodyStr = bodyObj == null ? "" : (bodyObj instanceof String s ? s : MiniJson.stringify(bodyObj));
-                builder.method(method.toUpperCase(), RequestBody.create(bodyStr, JSON_MEDIA));
+                builder.method(method.toUpperCase(), RequestBody.create(bodyStr, mediaType));
             } else {
                 builder.method(method.toUpperCase(), null);
             }
@@ -331,35 +343,80 @@ public final class LxQuickJsRuntime implements Closeable {
                   } catch (_) {}
                 }
               };
+              // 轻量定时器垫片（QuickJS4J 默认无 setTimeout/clearTimeout）
+              if (typeof globalThis.setTimeout !== 'function') {
+                let __tid = 1;
+                const __timers = new Set();
+                globalThis.setTimeout = (fn, _ms, ...args) => {
+                  const id = __tid++;
+                  __timers.add(id);
+                  Promise.resolve().then(() => {
+                    if (__timers.delete(id) && typeof fn === 'function') fn(...args);
+                  });
+                  return id;
+                };
+                globalThis.clearTimeout = (id) => { __timers.delete(id); };
+              }
               const request = (url, options, callback) => {
                 const opts = typeof options === 'function' ? {} : (options || {});
                 const cb = typeof options === 'function' ? options : callback;
-                const rawResp = lx_host.httpRequest(JSON.stringify({
-                  url: String(url),
-                  method: opts.method || 'GET',
-                  headers: opts.headers || {},
-                  body: opts.body !== undefined ? opts.body : (opts.form !== undefined ? opts.form : null),
-                }));
-                let parsed;
-                try {
-                  parsed = JSON.parse(rawResp);
-                } catch (e) {
-                  parsed = { error: 'Invalid HTTP bridge JSON', statusCode: 0, headers: {}, body: '' };
+                let cancelled = false;
+                const reqHeaders = Object.assign({}, opts.headers || {});
+                let reqBody = opts.body;
+                if (reqBody === undefined && opts.form !== undefined) {
+                  if (typeof opts.form === 'object' && opts.form !== null) {
+                    reqBody = Object.keys(opts.form)
+                      .map(k => encodeURIComponent(k) + '=' + encodeURIComponent(opts.form[k] == null ? '' : opts.form[k]))
+                      .join('&');
+                    if (!reqHeaders['Content-Type'] && !reqHeaders['content-type']) {
+                      reqHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
+                    }
+                  } else {
+                    reqBody = String(opts.form);
+                  }
                 }
-                let body = parsed.body || '';
-                if (body && typeof body === 'string' && (body.trim().startsWith('{') || body.trim().startsWith('['))) {
-                  try { body = JSON.parse(body); } catch (_) {}
-                }
-                const err = parsed.error ? new Error(parsed.error) : null;
-                const resp = { statusCode: parsed.statusCode || 0, headers: parsed.headers || {}, body };
-                if (typeof cb === 'function') {
-                  cb(err, resp, parsed.body || '');
-                }
-                return () => {};
+                const run = () => {
+                  if (cancelled) return;
+                  const rawResp = lx_host.httpRequest(JSON.stringify({
+                    url: String(url),
+                    method: opts.method || 'GET',
+                    headers: reqHeaders,
+                    body: reqBody !== undefined ? reqBody : null,
+                  }));
+                  if (cancelled) return;
+                  let parsed;
+                  try {
+                    parsed = JSON.parse(rawResp);
+                  } catch (e) {
+                    parsed = { error: 'Invalid HTTP bridge JSON', statusCode: 0, headers: {}, body: '' };
+                  }
+                  const rawText = parsed.body || '';
+                  let body = rawText;
+                  if (body && typeof body === 'string' && (body.trim().startsWith('{') || body.trim().startsWith('['))) {
+                    try { body = JSON.parse(body); } catch (_) {}
+                  }
+                  const err = parsed.error ? new Error(parsed.error) : null;
+                  const resp = {
+                    statusCode: parsed.statusCode || 0,
+                    status: parsed.statusCode || 0,
+                    headers: parsed.headers || {},
+                    body,
+                    raw: rawText,
+                  };
+                  if (typeof cb === 'function') {
+                    cb(err, resp, rawText);
+                  }
+                };
+                // 严格对齐 lx-music-desktop：先返回 cancel 函数，再异步回调 cb
+                Promise.resolve().then(run);
+                return () => { cancelled = true; };
               };
               const utils = {
                 buffer: {
-                  from: (str) => String(str),
+                  from: (str, enc) => {
+                    if (enc === 'base64') return lx_host.base64Decode(String(str));
+                    return String(str);
+                  },
                   bufToString: (buf, enc) => {
                     if (enc === 'base64') return lx_host.base64Encode(String(buf));
                     return String(buf);
