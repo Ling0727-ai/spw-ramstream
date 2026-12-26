@@ -204,12 +204,12 @@ fun RamStreamNativePage(backend: NativePageBackend) {
                     style = TextStyle(color = TextMuted, fontSize = 12.sp),
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ActionPill("刷新", CardBg, TextPrimary) {
                     reloadSources()
                 }
                 ActionPill(
-                    "远程存储",
+                    "远程",
                     if (activeTab == "remote") Accent else CardBg,
                     if (activeTab == "remote") Color.White else TextPrimary,
                 ) {
@@ -217,7 +217,7 @@ fun RamStreamNativePage(backend: NativePageBackend) {
                     editingSource = null
                 }
                 ActionPill(
-                    "在线搜索",
+                    "在线",
                     if (activeTab == "online") Accent else CardBg,
                     if (activeTab == "online") Color.White else TextPrimary,
                 ) {
@@ -225,7 +225,7 @@ fun RamStreamNativePage(backend: NativePageBackend) {
                     editingSource = null
                 }
                 ActionPill(
-                    "管理数据源",
+                    "数据源",
                     if (activeTab == "manager") Accent else CardBg,
                     if (activeTab == "manager") Color.White else TextPrimary,
                 ) {
@@ -468,12 +468,14 @@ private fun OnlineSearchPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BasicText(
-                    "当前音源：$activeScriptName（已保存 ${scripts.size} 个）" +
-                        if (activeSources.isNotBlank()) " · 支持 $activeSources" else "",
+                    "自动选源（已导入 ${scripts.size} 个 · 当前：$activeScriptName）",
                     style = TextStyle(color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
                 )
+                Spacer(Modifier.width(8.dp))
                 ActionPill(
-                    if (expandSources) "收起音源" else "导入/切换音源",
+                    if (expandSources) "收起" else "音源管理",
                     ItemBg,
                     TextPrimary,
                 ) { expandSources = !expandSources }

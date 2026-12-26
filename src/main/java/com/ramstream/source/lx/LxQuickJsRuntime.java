@@ -566,10 +566,25 @@ public final class LxQuickJsRuntime implements Closeable {
                     name: String(info.name || ''),
                     artists: info.singer ? String(info.singer).split(/\\s*\\/\\s*/).map(n => ({ name: n })) : [],
                     album: info.albumName ? { name: String(info.albumName), id: String(info.albumId || '') } : undefined,
+                    artwork: '',
+                    mediaType: 'music',
+                    qualities: {
+                      low: {},
+                      standard: {},
+                      high: {},
+                      super: {},
+                      lossless: {},
+                    },
+                    extra: {},
                   };
                   const prepared = typeof mf.handlers.media.prepare === 'function'
                     ? mf.handlers.media.prepare({ entity, quality: v2Quality })
                     : { sourceId: mf.manifest && mf.manifest.sourceId, id: entity.id, quality: v2Quality, raw: entity };
+                  if (prepared && typeof prepared === 'object') {
+                    if (!prepared.raw) prepared.raw = entity;
+                    if (!prepared.entity) prepared.entity = entity;
+                    if (!prepared.qualities) prepared.qualities = entity.qualities;
+                  }
                   Promise.resolve()
                     .then(() => mf.handlers.media.resolve(prepared, sdk))
                     .then(finishOk)

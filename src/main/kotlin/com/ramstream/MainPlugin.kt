@@ -234,6 +234,17 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 chartClient.fetchChart(chartId, 30)
 
             override fun playOnlineTrack(track: OnlineTrack, quality: String): Boolean {
+                // 像 LX Music 一样按平台自动选择对应音源脚本，无需手动切换
+                val allScripts = lxStore.loadAll()
+                val preferred = when (track.platform()) {
+                    OnlinePlatform.WY -> allScripts.firstOrNull { it.name().contains("网易") || it.name().contains("wy", ignoreCase = true) }
+                    OnlinePlatform.TX -> allScripts.firstOrNull { it.name().contains("QQ", ignoreCase = true) || it.name().contains("tx", ignoreCase = true) }
+                    OnlinePlatform.KG -> allScripts.firstOrNull { it.name().contains("酷狗") || it.name().contains("kg", ignoreCase = true) }
+                }
+                if (preferred != null && quickJs.activeScript()?.id() != preferred.id()) {
+                    quickJs.loadScript(preferred, lxStore.readScriptContent(preferred))
+                }
+
                 val resolvedUri = quickJs.resolveMusicUrl(track, quality)
                 val remote = HttpSourceFactory.open(
                     track.stableId(),
