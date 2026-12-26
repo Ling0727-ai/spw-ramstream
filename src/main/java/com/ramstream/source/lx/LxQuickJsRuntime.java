@@ -27,6 +27,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.Deflater;
+import java.util.zip.Inflater;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -84,7 +86,7 @@ public final class LxQuickJsRuntime implements Closeable {
         jsExecutor.submit(() -> {
             try {
                 destroyRunner();
-                Runner next = createRunner(entry);
+                Runner next = createRunner(entry, scriptContent);
                 next.compileAndExec(BOOTSTRAP_JS);
                 next.compileAndExec(scriptContent);
                 runner = next;
@@ -152,11 +154,14 @@ public final class LxQuickJsRuntime implements Closeable {
         }
     }
 
-    private Runner createRunner(LxScriptEntry entry) {
+    private Runner createRunner(LxScriptEntry entry, String rawScript) {
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("name", entry.name());
         meta.put("version", entry.version());
         meta.put("description", entry.description());
+        meta.put("author", "");
+        meta.put("homepage", "");
+        meta.put("rawScript", rawScript);
         String metaJson = MiniJson.stringify(meta);
 
         Builtins builtins = Builtins.builder("lx_host")
@@ -229,6 +234,8 @@ public final class LxQuickJsRuntime implements Closeable {
                 })
                 .addStringToString("aesEncrypt", this::executeAesEncrypt)
                 .addStringToString("rsaEncrypt", this::executeRsaEncrypt)
+                .addStringToString("zlibInflate", this::executeZlibInflate)
+                .addStringToString("zlibDeflate", this::executeZlibDeflate)
                 .build();
 
         Engine engine = Engine.builder().addBuiltins(builtins).build();
@@ -387,17 +394,63 @@ public final class LxQuickJsRuntime implements Closeable {
         try {
             Map<String, Object> req = MiniJson.parseObject(json);
             byte[] data = Base64.getDecoder().decode(str(req.get("data")));
+            // 对齐 ikun-music-desktop preload.js：左侧补零至 128 字节，RSA_NO_PADDING
+            if (data.length < 128) {
+                byte[] padded = new byte[128];
+                System.arraycopy(data, 0, padded, 128 - data.length, data.length);
+                data = padded;
+            }
             String pem = str(req.get("key"))
                     .replace("-----BEGIN PUBLIC KEY-----", "")
                     .replace("-----END PUBLIC KEY-----", "")
                     .replaceAll("\\s+", "");
             byte[] der = Base64.getDecoder().decode(pem);
             PublicKey pubKey = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
-            Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+            Cipher cipher = Cipher.getInstance("RSA/ECB/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, pubKey);
             return Base64.getEncoder().encodeToString(cipher.doFinal(data));
         } catch (Exception ex) {
             throw new RuntimeException("RSA encrypt failed: " + ex.getMessage(), ex);
+        }
+    }
+
+    private String executeZlibInflate(String b64) {
+        try {
+            byte[] input = Base64.getDecoder().decode(b64 == null ? "" : b64);
+            Inflater inflater = new Inflater();
+            inflater.setInput(input);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            while (!inflater.finished()) {
+                int count = inflater.inflate(buf);
+                if (count == 0 && inflater.needsInput()) {
+                    break;
+                }
+                out.write(buf, 0, count);
+            }
+            inflater.end();
+            return Base64.getEncoder().encodeToString(out.toByteArray());
+        } catch (Exception ex) {
+            throw new RuntimeException("zlib inflate failed: " + ex.getMessage(), ex);
+        }
+    }
+
+    private String executeZlibDeflate(String b64) {
+        try {
+            byte[] input = Base64.getDecoder().decode(b64 == null ? "" : b64);
+            Deflater deflater = new Deflater();
+            deflater.setInput(input);
+            deflater.finish();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            while (!deflater.finished()) {
+                int count = deflater.deflate(buf);
+                out.write(buf, 0, count);
+            }
+            deflater.end();
+            return Base64.getEncoder().encodeToString(out.toByteArray());
+        } catch (Exception ex) {
+            throw new RuntimeException("zlib deflate failed: " + ex.getMessage(), ex);
         }
     }
 
@@ -472,6 +525,7 @@ public final class LxQuickJsRuntime implements Closeable {
                 if (typeof handler === 'function') {
                   listeners[eventName] = handler;
                 }
+                return Promise.resolve();
               };
               const send = (eventName, data) => {
                 if (eventName === EVENT_NAMES.inited) {
@@ -480,6 +534,7 @@ public final class LxQuickJsRuntime implements Closeable {
                     lx_host.inited(keys);
                   } catch (_) {}
                 }
+                return Promise.resolve();
               };
               // 轻量定时器垫片（QuickJS4J 默认无 setTimeout/clearTimeout）
               if (typeof globalThis.setTimeout !== 'function') {
@@ -539,13 +594,16 @@ public final class LxQuickJsRuntime implements Closeable {
                   const err = parsed.error ? new Error(parsed.error) : null;
                   const resp = {
                     statusCode: parsed.statusCode || 0,
+                    statusMessage: '',
                     status: parsed.statusCode || 0,
                     headers: parsed.headers || {},
+                    bytes: rawText.length,
+                    raw: __makeBuf(lx_host.base64Encode(rawText)),
                     body,
-                    raw: rawText,
                   };
                   if (typeof cb === 'function') {
-                    cb(err, resp, rawText);
+                    // 对齐 ikun-music-desktop preload.js：第 3 个参数与 resp.body 一致（已解析 JSON）
+                    cb(err, err ? null : resp, err ? null : body);
                   }
                 };
                 // 严格对齐 lx-music-desktop：先返回 cancel 函数，再异步回调 cb
@@ -615,6 +673,22 @@ public final class LxQuickJsRuntime implements Closeable {
                       key: String(key || ''),
                     }));
                     return __makeBuf(outB64);
+                  },
+                },
+                zlib: {
+                  inflate: (buf) => {
+                    try {
+                      return Promise.resolve(__makeBuf(lx_host.zlibInflate(__toB64(buf, 'base64'))));
+                    } catch (e) {
+                      return Promise.reject(e);
+                    }
+                  },
+                  deflate: (data) => {
+                    try {
+                      return Promise.resolve(__makeBuf(lx_host.zlibDeflate(__toB64(data, 'utf8'))));
+                    } catch (e) {
+                      return Promise.reject(e);
+                    }
                   },
                 },
               };
