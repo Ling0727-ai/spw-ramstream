@@ -5,13 +5,17 @@
 
 package com.ramstream.playback.hook.nativeui
 
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,7 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
@@ -44,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.ramstream.cache.CacheData.CacheStats
 import com.ramstream.common.config.SourceConfigStore.StoredSource
 import com.ramstream.source.lx.LxScriptData.LxScriptEntry
+import com.ramstream.source.online.OnlineChartClient
 import com.ramstream.source.online.OnlineTrackData.OnlinePlatform
 import com.ramstream.source.online.OnlineTrackData.OnlineTrack
 import com.ramstream.source.shared.RemoteSourceData.RemoteEntry
@@ -71,6 +78,7 @@ interface NativePageBackend {
         throw UnsupportedOperationException("LX runtime not configured")
     fun deleteLxScript(id: String): Boolean = false
     fun searchOnline(platform: OnlinePlatform?, keyword: String): List<OnlineTrack> = emptyList()
+    fun fetchChart(chartId: String): List<OnlineTrack> = emptyList()
     fun playOnlineTrack(track: OnlineTrack, quality: String): Boolean = false
 }
 
@@ -108,8 +116,8 @@ private val InputBg = Color(0xE0141822)
 private val Accent = Color(0xFF5B8CFF)
 private val TextPrimary = Color(0xFFEEF1F7)
 private val TextMuted = Color(0xFF9BA4B5)
-private val Danger = Color(0xFFFF6B7A)
-private val DangerBg = Color(0x33FF5C6C)
+private val Danger = Color(0xFFFF8F9B)
+private val DangerBg = Color(0xDD2A1218)
 
 @Composable
 fun RamStreamNativePage(backend: NativePageBackend) {
@@ -343,55 +351,64 @@ fun RamStreamNativePage(backend: NativePageBackend) {
             )
         }
 
-        // 目录/文件列表
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(entries, key = { "${it.directory()}:${it.path()}" }) { entry ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ItemBg)
-                        .clickable {
-                            val sid = selectedSourceId ?: return@clickable
-                            if (entry.directory()) {
-                                loadDir(sid, entry.path())
-                            } else {
-                                statusText = "正在打开：${entry.name()}"
-                                ioExecutor.submit {
-                                    val audioList = entries.filter { !it.directory() }
-                                    val idx = audioList.indexOfFirst { it.path() == entry.path() }
-                                    val ok = if (idx >= 0) {
-                                        backend.playDirectory(sid, audioList, idx)
-                                    } else {
-                                        backend.playSingle(sid, entry)
-                                    }
-                                    statusText = if (ok) {
-                                        "正在 SPW 中播放：${entry.name()}"
-                                    } else {
-                                        "播放失败：${entry.name()}"
+        // 目录/文件列表（带滚动条 + 底部避让浮动播放栏）
+        val dirListState = rememberLazyListState()
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = dirListState,
+                contentPadding = PaddingValues(end = 12.dp, bottom = 96.dp),
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(entries, key = { "${it.directory()}:${it.path()}" }) { entry ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ItemBg)
+                            .clickable {
+                                val sid = selectedSourceId ?: return@clickable
+                                if (entry.directory()) {
+                                    loadDir(sid, entry.path())
+                                } else {
+                                    statusText = "正在打开：${entry.name()}"
+                                    ioExecutor.submit {
+                                        val audioList = entries.filter { !it.directory() }
+                                        val idx = audioList.indexOfFirst { it.path() == entry.path() }
+                                        val ok = if (idx >= 0) {
+                                            backend.playDirectory(sid, audioList, idx)
+                                        } else {
+                                            backend.playSingle(sid, entry)
+                                        }
+                                        statusText = if (ok) {
+                                            "正在 SPW 中播放：${entry.name()}"
+                                        } else {
+                                            "播放失败：${entry.name()}"
+                                        }
                                     }
                                 }
                             }
-                        }
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    BasicText(
-                        (if (entry.directory()) "📁  " else "🎵  ") + entry.name(),
-                        style = TextStyle(color = TextPrimary, fontSize = 14.sp),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    BasicText(
-                        if (entry.directory()) "目录" else formatSize(entry.contentLength()),
-                        style = TextStyle(color = TextMuted, fontSize = 12.sp),
-                    )
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        BasicText(
+                            (if (entry.directory()) "📁  " else "🎵  ") + entry.name(),
+                            style = TextStyle(color = TextPrimary, fontSize = 14.sp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        BasicText(
+                            if (entry.directory()) "目录" else formatSize(entry.contentLength()),
+                            style = TextStyle(color = TextMuted, fontSize = 12.sp),
+                        )
+                    }
                 }
             }
+            VerticalScrollbar(
+                adapter = rememberScrollbarAdapter(dirListState),
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+            )
         }
     }
 }
@@ -409,7 +426,9 @@ private fun OnlineSearchPanel(
     var platformFilter by remember { mutableStateOf<OnlinePlatform?>(null) }
     var quality by remember { mutableStateOf("flac") }
     var results by remember { mutableStateOf<List<OnlineTrack>>(emptyList()) }
-    var status by remember { mutableStateOf("请先导入 LX 自定义音源 .js 文件，然后搜索网易云 / QQ音乐 / 酷狗") }
+    var activeChartId by remember { mutableStateOf<String?>(null) }
+    var expandSources by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("请先导入 LX 自定义音源 .js 或订阅链接，然后搜索网易云 / QQ音乐 / 酷狗") }
     var error by remember { mutableStateOf<String?>(null) }
 
     fun refreshScripts() {
@@ -419,6 +438,9 @@ private fun OnlineSearchPanel(
                     scripts = list
                     activeScriptId = backend.activeLxScriptId()
                     activeSources = backend.activeLxSources()
+                    if (list.isEmpty()) {
+                        expandSources = true
+                    }
                 }
         }
     }
@@ -427,77 +449,99 @@ private fun OnlineSearchPanel(
         refreshScripts()
     }
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // LX 自定义音源导入与切换区
+    val activeScriptName = scripts.firstOrNull { it.id() == activeScriptId }?.let { "${it.name()} ${it.version()}" }
+        ?: "未选择音源"
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // 紧凑型 LX 音源管理栏（可折叠，给搜索结果留出最大空间）
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(CardBg)
-                .padding(12.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LabeledField(
-                    "LX 音源本地路径或 https:// 订阅链接（支持 ikun / lx-music *.js）",
-                    scriptPathInput,
-                    "https://.../source.js 或 C:\\...\\source.js",
-                    Modifier.weight(1f),
-                ) { scriptPathInput = it }
-                Box(modifier = Modifier.padding(top = 16.dp)) {
-                    ActionPill("导入音源", Accent, Color.White) {
-                        val path = scriptPathInput.trim().removeSurrounding("\"")
-                        if (path.isEmpty()) return@ActionPill
-                        error = null
-                        status = "正在 QuickJS 中加载音源脚本..."
-                        ioExecutor.submit {
-                            runCatching { backend.importLxScript(path) }
-                                .onSuccess { imported ->
-                                    scriptPathInput = ""
-                                    status = "已导入并启用音源：${imported.name()} v${imported.version()}"
-                                    refreshScripts()
-                                }
-                                .onFailure { err ->
-                                    error = err.message ?: err.javaClass.simpleName
-                                    status = "导入失败"
-                                }
+                BasicText(
+                    "当前音源：$activeScriptName（已保存 ${scripts.size} 个）" +
+                        if (activeSources.isNotBlank()) " · 支持 $activeSources" else "",
+                    style = TextStyle(color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                )
+                ActionPill(
+                    if (expandSources) "收起音源" else "导入/切换音源",
+                    ItemBg,
+                    TextPrimary,
+                ) { expandSources = !expandSources }
+            }
+
+            if (expandSources) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LabeledField(
+                        "LX 音源本地路径或 https:// 订阅链接（重复链接自动覆盖更新）",
+                        scriptPathInput,
+                        "https://.../source.js 或 C:\\...\\source.js",
+                        Modifier.weight(1f),
+                    ) { scriptPathInput = it }
+                    Box(modifier = Modifier.padding(top = 16.dp)) {
+                        ActionPill("导入音源", Accent, Color.White) {
+                            val path = scriptPathInput.trim().removeSurrounding("\"")
+                            if (path.isEmpty()) return@ActionPill
+                            error = null
+                            status = "正在下载/加载音源..."
+                            ioExecutor.submit {
+                                runCatching { backend.importLxScript(path) }
+                                    .onSuccess { imported ->
+                                        scriptPathInput = ""
+                                        status = "已导入并启用音源：${imported.name()} v${imported.version()}"
+                                        refreshScripts()
+                                    }
+                                    .onFailure { err ->
+                                        error = err.message ?: err.javaClass.simpleName
+                                        status = "导入失败"
+                                    }
+                            }
                         }
                     }
                 }
-            }
 
-            if (scripts.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    BasicText("已导入：", style = TextStyle(color = TextMuted, fontSize = 11.sp))
-                    scripts.forEach { s ->
-                        val selected = s.id() == activeScriptId
-                        ActionPill(
-                            "${s.name()} ${s.version()}",
-                            if (selected) Accent else ItemBg,
-                            if (selected) Color.White else TextPrimary,
-                        ) {
-                            ioExecutor.submit {
-                                runCatching { backend.activateLxScript(s.id()) }
-                                    .onSuccess {
-                                        status = "已切换音源：${s.name()}"
-                                        refreshScripts()
-                                    }
-                                    .onFailure { err -> error = err.message ?: err.javaClass.simpleName }
+                if (scripts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        scripts.forEach { s ->
+                            val selected = s.id() == activeScriptId
+                            ActionPill(
+                                "${s.name()} ${s.version()}",
+                                if (selected) Accent else ItemBg,
+                                if (selected) Color.White else TextPrimary,
+                            ) {
+                                ioExecutor.submit {
+                                    runCatching { backend.activateLxScript(s.id()) }
+                                        .onSuccess {
+                                            status = "已切换音源：${s.name()}"
+                                            refreshScripts()
+                                        }
+                                        .onFailure { err -> error = err.message ?: err.javaClass.simpleName }
+                                }
+                            }
+                            ActionPill("×", DangerBg, Danger) {
+                                ioExecutor.submit {
+                                    backend.deleteLxScript(s.id())
+                                    refreshScripts()
+                                }
                             }
                         }
-                        ActionPill("×", DangerBg, Danger) {
-                            ioExecutor.submit {
-                                backend.deleteLxScript(s.id())
-                                refreshScripts()
-                            }
-                        }
-                    }
-                    if (activeSources.isNotBlank()) {
-                        BasicText("支持：$activeSources", style = TextStyle(color = TextMuted, fontSize = 11.sp))
                     }
                 }
             }
@@ -558,6 +602,36 @@ private fun OnlineSearchPanel(
                     }
                 }
             }
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText("榜单：", style = TextStyle(color = TextMuted, fontSize = 11.sp))
+                OnlineChartClient.BUILTIN_CHARTS.forEach { chart ->
+                    val selected = activeChartId == chart.id()
+                    ActionPill(
+                        chart.label(),
+                        if (selected) Accent else ItemBg,
+                        if (selected) Color.White else TextPrimary,
+                    ) {
+                        activeChartId = chart.id()
+                        error = null
+                        status = "正在加载「${chart.label()}」..."
+                        ioExecutor.submit {
+                            runCatching { backend.fetchChart(chart.id()) }
+                                .onSuccess { list ->
+                                    results = list
+                                    status = "${chart.label()} · 共 ${list.size} 首（点击通过 LX 音源解析并在 SPW 播放）"
+                                }
+                                .onFailure { err ->
+                                    error = err.message ?: err.javaClass.simpleName
+                                    status = "榜单加载失败"
+                                }
+                        }
+                    }
+                }
+            }
         }
 
         if (error != null) {
@@ -570,55 +644,64 @@ private fun OnlineSearchPanel(
             BasicText(status, style = TextStyle(color = TextMuted, fontSize = 12.sp))
         }
 
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(results, key = { it.stableId() }) { track ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ItemBg)
-                        .clickable {
-                            error = null
-                            status = "正在通过 LX 音源解析：${track.title()} (${quality.uppercase()})..."
-                            ioExecutor.submit {
-                                runCatching { backend.playOnlineTrack(track, quality) }
-                                    .onSuccess { ok ->
-                                        status = if (ok) {
-                                            "正在 SPW 中播放：${track.title()} — ${track.artist()}"
-                                        } else {
-                                            "播放失败：请确认已导入兼容的 LX 音源且 SPW 引擎已就绪"
+        val resultsListState = rememberLazyListState()
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = resultsListState,
+                contentPadding = PaddingValues(end = 12.dp, bottom = 96.dp),
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(results, key = { it.stableId() }) { track ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ItemBg)
+                            .clickable {
+                                error = null
+                                status = "正在通过 LX 音源解析：${track.title()} (${quality.uppercase()})..."
+                                ioExecutor.submit {
+                                    runCatching { backend.playOnlineTrack(track, quality) }
+                                        .onSuccess { ok ->
+                                            status = if (ok) {
+                                                "正在 SPW 中播放：${track.title()} — ${track.artist()}"
+                                            } else {
+                                                "播放失败：请确认已导入兼容的 LX 音源且 SPW 引擎已就绪"
+                                            }
                                         }
-                                    }
-                                    .onFailure { err ->
-                                        error = err.message ?: err.javaClass.simpleName
-                                        status = "解析失败"
-                                    }
+                                        .onFailure { err ->
+                                            error = err.message ?: err.javaClass.simpleName
+                                            status = "解析失败"
+                                        }
+                                }
                             }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            BasicText(
+                                track.title(),
+                                style = TextStyle(color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                            )
+                            BasicText(
+                                "${track.artist()}${if (track.album().isNotBlank()) " · ${track.album()}" else ""}",
+                                style = TextStyle(color = TextMuted, fontSize = 11.sp),
+                            )
                         }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                        Spacer(Modifier.width(12.dp))
                         BasicText(
-                            track.title(),
-                            style = TextStyle(color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium),
-                        )
-                        BasicText(
-                            "${track.artist()}${if (track.album().isNotBlank()) " · ${track.album()}" else ""}",
-                            style = TextStyle(color = TextMuted, fontSize = 11.sp),
+                            track.platform().displayName(),
+                            style = TextStyle(color = Accent, fontSize = 12.sp),
                         )
                     }
-                    Spacer(Modifier.width(12.dp))
-                    BasicText(
-                        track.platform().displayName(),
-                        style = TextStyle(color = Accent, fontSize = 12.sp),
-                    )
                 }
             }
+            VerticalScrollbar(
+                adapter = rememberScrollbarAdapter(resultsListState),
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+            )
         }
     }
 }

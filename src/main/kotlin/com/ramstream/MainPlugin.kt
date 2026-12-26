@@ -17,6 +17,7 @@ import com.ramstream.source.lx.LxQuickJsRuntime
 import com.ramstream.source.lx.LxScriptData.LxScriptEntry
 import com.ramstream.source.lx.LxScriptStore
 import com.ramstream.source.memory.InMemoryAudioSource
+import com.ramstream.source.online.OnlineChartClient
 import com.ramstream.source.online.OnlineSearchClient
 import com.ramstream.source.online.OnlineTrackData.OnlinePlatform
 import com.ramstream.source.online.OnlineTrackData.OnlineTrack
@@ -107,6 +108,7 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         val lxStore = LxScriptStore(dataDir)
         val searchClient = OnlineSearchClient.createDefault()
         onlineSearchClient = searchClient
+        val chartClient = OnlineChartClient(searchClient.httpClient())
         val quickJs = LxQuickJsRuntime(searchClient.httpClient())
         lxRuntime = quickJs
 
@@ -201,9 +203,15 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             override fun activeLxSources(): String = quickJs.supportedSourcesSummary()
 
             override fun importLxScript(filePath: String): LxScriptEntry {
-                val entry = lxStore.importFromPathOrUrl(filePath, searchClient.httpClient())
-                quickJs.loadScript(entry, lxStore.readScriptContent(entry))
-                return entry
+                val imported = lxStore.importAllFromPathOrUrl(filePath, searchClient.httpClient())
+                val first = imported.first()
+                // 若是订阅清单 JSON 展开了多个脚本，只加载第一个可用脚本而不阻断全部导入
+                runCatching {
+                    quickJs.loadScript(first, lxStore.readScriptContent(first))
+                }.onFailure { err ->
+                    logger.log(Level.WARNING, "Imported ${imported.size} plugin(s), but initial QuickJS load failed for ${first.name()}", err)
+                }
+                return first
             }
 
             override fun activateLxScript(id: String): LxScriptEntry {
@@ -221,6 +229,9 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 } else {
                     searchClient.search(platform, keyword, 25)
                 }
+
+            override fun fetchChart(chartId: String): List<OnlineTrack> =
+                chartClient.fetchChart(chartId, 30)
 
             override fun playOnlineTrack(track: OnlineTrack, quality: String): Boolean {
                 val resolvedUri = quickJs.resolveMusicUrl(track, quality)

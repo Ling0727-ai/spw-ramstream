@@ -39,40 +39,49 @@ public final class LxScriptStore {
 
     public synchronized LxScriptEntry importFromPathOrUrl(String pathOrUrl, OkHttpClient httpClient)
             throws IOException {
+        List<LxScriptEntry> imported = importAllFromPathOrUrl(pathOrUrl, httpClient);
+        return imported.get(0);
+    }
+
+    /**
+     * 支持导入单个本地 .js、单个远程 .js 链接，或 {"plugins": [{name, version, url}, ...]} 订阅清单 JSON。
+     */
+    public synchronized List<LxScriptEntry> importAllFromPathOrUrl(String pathOrUrl, OkHttpClient httpClient)
+            throws IOException {
         Objects.requireNonNull(pathOrUrl, "pathOrUrl must not be null");
         String trimmed = pathOrUrl.trim();
         if (trimmed.isEmpty()) {
             throw new IllegalArgumentException("路径或订阅链接不能为空");
         }
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-            return importFromUrl(trimmed, httpClient);
+            return importAllFromUrl(trimmed, httpClient);
         }
-        return importScript(Path.of(trimmed));
+        return List.of(importScript(Path.of(trimmed)));
     }
 
     public synchronized LxScriptEntry importFromUrl(String subscriptionUrl, OkHttpClient httpClient)
             throws IOException {
+        return importAllFromUrl(subscriptionUrl, httpClient).get(0);
+    }
+
+    public synchronized List<LxScriptEntry> importAllFromUrl(String subscriptionUrl, OkHttpClient httpClient)
+            throws IOException {
         Objects.requireNonNull(httpClient, "httpClient must not be null");
         URI uri = URI.create(subscriptionUrl.trim());
-        Request request = new Request.Builder()
-                .url(uri.toString())
-                .header("User-Agent", "spw-ramstream/0.1.0")
-                .get()
-                .build();
-        String content;
-        try (Response response = httpClient.newCall(request).execute()) {
-            if (!response.isSuccessful()) {
-                throw new IOException("下载 LX 音源订阅失败: HTTP " + response.code());
-            }
-            ResponseBody body = response.body();
-            if (body == null) {
-                throw new IOException("音源订阅响应为空");
-            }
-            content = body.string();
-        }
+        String content = fetchText(uri, httpClient);
         if (content.isBlank()) {
             throw new IOException("音源订阅内容为空");
         }
+
+        // 若返回的是 {"plugins": [...]} 订阅清单 JSON，自动展开下载其中的 .js 音源
+        String stripped = content.trim();
+        if (stripped.startsWith("{") && stripped.contains("\"plugins\"")) {
+            List<LxScriptEntry> expanded = importSubscriptionManifest(stripped, uri, httpClient);
+            if (!expanded.isEmpty()) {
+                return expanded;
+            }
+        }
+
         String rawPath = uri.getPath();
         String fallbackName = rawPath != null && rawPath.contains("/")
                 ? rawPath.substring(rawPath.lastIndexOf('/') + 1)
@@ -80,7 +89,68 @@ public final class LxScriptStore {
         if (fallbackName.isBlank()) {
             fallbackName = "lx-source.js";
         }
-        return persistScript(fallbackName, content, subscriptionUrl.trim());
+        return List.of(persistScript(fallbackName, content, subscriptionUrl.trim()));
+    }
+
+    private List<LxScriptEntry> importSubscriptionManifest(
+            String json, URI manifestUri, OkHttpClient httpClient) throws IOException {
+        Map<String, Object> root = MiniJson.parseObject(json);
+        Object pluginsObj = root.get("plugins");
+        if (!(pluginsObj instanceof List<?> plugins) || plugins.isEmpty()) {
+            throw new IOException("订阅清单 JSON 中未包含任何 plugins");
+        }
+        List<LxScriptEntry> imported = new ArrayList<>();
+        for (Object item : plugins) {
+            if (!(item instanceof Map<?, ?> map)) {
+                continue;
+            }
+            String pluginUrl = str(map, "url").trim();
+            if (pluginUrl.isEmpty()) {
+                continue;
+            }
+            String pluginName = str(map, "name").trim();
+            String pluginVersion = str(map, "version").trim();
+            String pluginAuthor = str(map, "author").trim();
+            URI resolvedUri = manifestUri.resolve(pluginUrl);
+            try {
+                String scriptText = fetchText(resolvedUri, httpClient);
+                if (scriptText.isBlank()) {
+                    continue;
+                }
+                String displayName = pluginName.isEmpty() ? resolvedUri.getPath() : pluginName;
+                LxScriptEntry entry = persistScriptWithMeta(
+                        displayName,
+                        pluginVersion.isEmpty() ? "1.0.0" : pluginVersion,
+                        pluginAuthor.isEmpty() ? "" : "Author: " + pluginAuthor,
+                        scriptText,
+                        resolvedUri.toString());
+                imported.add(entry);
+            } catch (IOException ignored) {
+                // 单个插件下载失败不阻塞其余插件导入
+            }
+        }
+        if (imported.isEmpty()) {
+            throw new IOException("订阅清单中的插件全部下载失败");
+        }
+        return imported;
+    }
+
+    private String fetchText(URI uri, OkHttpClient httpClient) throws IOException {
+        Request request = new Request.Builder()
+                .url(uri.toString())
+                .header("User-Agent", "spw-ramstream/0.1.0")
+                .get()
+                .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            if (!response.isSuccessful()) {
+                throw new IOException("下载音源失败: HTTP " + response.code());
+            }
+            ResponseBody body = response.body();
+            if (body == null) {
+                throw new IOException("音源响应为空");
+            }
+            return body.string();
+        }
     }
 
     public synchronized LxScriptEntry importScript(Path sourceFile) throws IOException {
@@ -93,17 +163,41 @@ public final class LxScriptStore {
     }
 
     private LxScriptEntry persistScript(String fallbackName, String content, String sourceUrl) throws IOException {
-        String id = "lx-" + UUID.randomUUID().toString().substring(0, 8);
+        LxScriptEntry parsed = LxScriptData.parseMetadata("tmp", fallbackName, content, sourceUrl);
+        return persistScriptWithMeta(parsed.name(), parsed.version(), parsed.description(), content, sourceUrl);
+    }
+
+    private LxScriptEntry persistScriptWithMeta(
+            String name, String version, String description, String content, String sourceUrl) throws IOException {
         Files.createDirectories(scriptsDir);
-        String storedName = id + ".js";
+        List<LxScriptEntry> all = loadAll();
+
+        // 按订阅链接（优先）或名称去重，避免重复导入产生多份相同音源
+        int existingIdx = -1;
+        for (int i = 0; i < all.size(); i++) {
+            LxScriptEntry cur = all.get(i);
+            boolean sameUrl = sourceUrl != null && !sourceUrl.isBlank() && sourceUrl.equals(cur.sourceUrl());
+            boolean sameLocalName = (sourceUrl == null || sourceUrl.isBlank())
+                    && (cur.sourceUrl() == null || cur.sourceUrl().isBlank())
+                    && name.equals(cur.name());
+            if (sameUrl || sameLocalName) {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        String id = existingIdx >= 0
+                ? all.get(existingIdx).id()
+                : "lx-" + UUID.randomUUID().toString().substring(0, 8);
+        String storedName = existingIdx >= 0 ? all.get(existingIdx).storedFileName() : id + ".js";
         Files.writeString(scriptsDir.resolve(storedName), content, StandardCharsets.UTF_8);
 
-        LxScriptEntry parsed = LxScriptData.parseMetadata(id, fallbackName, content, sourceUrl);
-        LxScriptEntry stored = new LxScriptEntry(
-                id, parsed.name(), parsed.version(), parsed.description(), storedName, sourceUrl);
-
-        List<LxScriptEntry> all = loadAll();
-        all.add(stored);
+        LxScriptEntry stored = new LxScriptEntry(id, name, version, description, storedName, sourceUrl);
+        if (existingIdx >= 0) {
+            all.set(existingIdx, stored);
+        } else {
+            all.add(stored);
+        }
         saveAll(all);
         return stored;
     }
