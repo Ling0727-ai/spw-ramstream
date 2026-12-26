@@ -508,7 +508,7 @@ public final class LxQuickJsRuntime implements Closeable {
                 if (mf && mf.handlers && mf.handlers.media && typeof mf.handlers.media.resolve === 'function') {
                   const info = (payload.info && payload.info.musicInfo) || {};
                   const quality = (payload.info && payload.info.type) || '320k';
-                  const v2Quality = quality === 'flac' ? 'lossless' : (quality === '320k' ? 'high' : 'standard');
+                  const v2Quality = quality === 'flac' ? 'flac' : (quality === '320k' ? '320k' : '128k');
                   const storage = new Map();
                   const sdk = {
                     http: {
@@ -574,6 +574,10 @@ public final class LxQuickJsRuntime implements Closeable {
                       high: {},
                       super: {},
                       lossless: {},
+                      '128k': {},
+                      '320k': {},
+                      flac: {},
+                      flac24bit: {},
                     },
                     extra: {},
                   };
