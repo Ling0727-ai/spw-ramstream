@@ -28,6 +28,7 @@ import java.util.logging.Logger
 class SpwPlaybackHook(
     private val hostLoader: ClassLoader,
     private val authorized: () -> Boolean,
+    private val onTrackLoaded: (String) -> Unit = {},
 ) : AutoCloseable {
 
     data class QueueTrack(
@@ -370,6 +371,9 @@ class SpwPlaybackHook(
                                 val id = itemIdGetter.invoke(item) as? String ?: return
                                 if (consumeStartGateIfMatched(id)) {
                                     playerPlayMethod.invoke(player)
+                                }
+                                if (id.startsWith("ramstream:")) {
+                                    onTrackLoaded(id.removePrefix("ramstream:"))
                                 }
                             }.onFailure { cancelStartGate() }
                         }

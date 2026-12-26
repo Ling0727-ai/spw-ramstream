@@ -14,6 +14,7 @@ import java.util.logging.Logger
 class SpwHookBridge(
     private val pageBackend: NativePageBackend,
     private val onOpenConsole: () -> Unit = {},
+    private val onTrackLoaded: (String) -> Unit = {},
 ) {
 
     private val logger: Logger = Logger.getLogger(SpwHookBridge::class.java.name)
@@ -23,6 +24,9 @@ class SpwHookBridge(
 
     @Volatile
     private var sidebarHook: SpwSidebarHook? = null
+
+    @Volatile
+    private var metadataPresenter: SpwMetadataPresenter? = null
 
     fun install() {
         if (!isPermissionGranted()) {
@@ -35,9 +39,11 @@ class SpwHookBridge(
         val pHook = SpwPlaybackHook(
             hostLoader = javaClass.classLoader,
             authorized = ::isPermissionGranted,
+            onTrackLoaded = onTrackLoaded,
         )
         playbackHook = pHook
         pHook.install(hooks)
+        metadataPresenter = SpwMetadataPresenter(javaClass.classLoader)
 
         val sHook = SpwSidebarHook(
             hostLoader = javaClass.classLoader,
@@ -92,7 +98,14 @@ class SpwHookBridge(
         return hook.playQueue(tracks, startIndex)
     }
 
+    fun publishMetadata(coverBytes: ByteArray?, lyrics: String?): Boolean {
+        val presenter = metadataPresenter ?: return false
+        return presenter.publish(coverBytes, lyrics)
+    }
+
     fun uninstall() {
+        metadataPresenter?.clearOwned()
+        metadataPresenter = null
         sidebarHook?.close()
         sidebarHook = null
         playbackHook?.close()

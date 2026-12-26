@@ -12,16 +12,19 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * 仅通过 Range 读取首尾小块解析元信息：
+ * 仅通过 Range 读取元信息区块：
  * <ul>
- *   <li>头部：FLAC Vorbis Comment、MP3 ID3v2.3/2.4 (TIT2/TPE1/TALB)</li>
+ *   <li>FLAC：按 metadata block 头跳跃定位 VORBIS_COMMENT（含 LYRICS/UNSYNCEDLYRICS）与 PICTURE 封面</li>
+ *   <li>MP3 ID3v2.3/2.4：解析 TIT2/TPE1/TALB、USLT 内嵌歌词与 APIC 内嵌封面</li>
  *   <li>尾部：MP3 ID3v1 (128 字节)</li>
  * </ul>
  * 非 Range 源或解析失败时优雅回退到文件名。
  */
 public final class RangeTagParser implements TagParser {
 
-    private static final int MAX_HEAD_PROBE_BYTES = 128 * 1024;
+    private static final int MAX_HEAD_PROBE_BYTES = 256 * 1024;
+    private static final int MAX_VORBIS_BLOCK_BYTES = 512 * 1024;
+    private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final int ID3V1_LENGTH = 128;
 
     @Override
@@ -33,14 +36,15 @@ public final class RangeTagParser implements TagParser {
         }
 
         try {
+            byte[] magic = source.readRange(new ByteRange(0L, 4)).data();
+            if (isFlacMagic(magic)) {
+                return parseFlacStream(source, fallback);
+            }
+
             int headLen = (int) Math.min(source.length(), MAX_HEAD_PROBE_BYTES);
             byte[] head = source.readRange(new ByteRange(0L, headLen)).data();
 
-            AudioMetadata flac = tryParseFlac(head, fallback);
-            if (flac != null) {
-                return flac;
-            }
-            AudioMetadata id3v2 = tryParseId3v2(head, fallback);
+            AudioMetadata id3v2 = tryParseId3v2(head, source, fallback);
             if (id3v2 != null) {
                 return id3v2;
             }
@@ -57,41 +61,96 @@ public final class RangeTagParser implements TagParser {
         return fallback;
     }
 
-    private static AudioMetadata tryParseFlac(byte[] head, AudioMetadata fallback) {
-        if (head.length < 8
-                || head[0] != 'f'
-                || head[1] != 'L'
-                || head[2] != 'a'
-                || head[3] != 'C') {
-            return null;
-        }
-        int pos = 4;
-        while (pos + 4 <= head.length) {
-            int headerByte = head[pos] & 0xFF;
-            boolean isLast = (headerByte & 0x80) != 0;
-            int blockType = headerByte & 0x7F;
-            int blockLen = ((head[pos + 1] & 0xFF) << 16)
-                    | ((head[pos + 2] & 0xFF) << 8)
-                    | (head[pos + 3] & 0xFF);
-            pos += 4;
-            if (pos + blockLen > head.length) {
+    private static boolean isFlacMagic(byte[] b) {
+        return b.length >= 4 && b[0] == 'f' && b[1] == 'L' && b[2] == 'a' && b[3] == 'C';
+    }
+
+    private static AudioMetadata parseFlacStream(SeekableAudioSource source, AudioMetadata fallback)
+            throws IOException {
+        String title = fallback.title();
+        String artist = "";
+        String album = "";
+        String lyrics = "";
+        byte[] cover = null;
+        int coverType = -1;
+
+        long pos = 4L;
+        long totalLen = source.length();
+        int blocks = 0;
+        while (pos + 4 <= totalLen && blocks++ < 64) {
+            byte[] hdr = source.readRange(new ByteRange(pos, 4)).data();
+            if (hdr.length < 4) {
                 break;
             }
-            if (blockType == 4) {
-                Map<String, String> comments = parseVorbisComments(head, pos, blockLen);
-                return new AudioMetadata(
-                        nonBlankOr(comments.get("title"), fallback.title()),
-                        nonBlankOr(comments.get("artist"), ""),
-                        nonBlankOr(comments.get("album"), ""),
-                        "flac",
-                        fallback.fileSizeBytes());
+            int headerByte = hdr[0] & 0xFF;
+            boolean isLast = (headerByte & 0x80) != 0;
+            int blockType = headerByte & 0x7F;
+            int blockLen = ((hdr[1] & 0xFF) << 16)
+                    | ((hdr[2] & 0xFF) << 8)
+                    | (hdr[3] & 0xFF);
+            pos += 4;
+            if (blockLen < 0 || pos + blockLen > totalLen) {
+                break;
+            }
+            if (blockType == 4 && blockLen <= MAX_VORBIS_BLOCK_BYTES) {
+                byte[] block = source.readRange(new ByteRange(pos, blockLen)).data();
+                Map<String, String> comments = parseVorbisComments(block, 0, block.length);
+                title = nonBlankOr(comments.get("title"), title);
+                artist = nonBlankOr(comments.get("artist"), artist);
+                album = nonBlankOr(comments.get("album"), album);
+                String embeddedLyrics = firstNonBlank(
+                        comments.get("lyrics"),
+                        comments.get("unsyncedlyrics"),
+                        comments.get("lyric"));
+                if (!embeddedLyrics.isBlank()) {
+                    lyrics = embeddedLyrics;
+                }
+            } else if (blockType == 6 && blockLen <= MAX_COVER_BYTES && (cover == null || coverType != 3)) {
+                byte[] block = source.readRange(new ByteRange(pos, blockLen)).data();
+                FlacPicture pic = parseFlacPicture(block);
+                if (pic != null && (cover == null || (pic.pictureType == 3 && coverType != 3))) {
+                    cover = pic.data;
+                    coverType = pic.pictureType;
+                }
             }
             pos += blockLen;
             if (isLast) {
                 break;
             }
         }
-        return new AudioMetadata(fallback.title(), "", "", "flac", fallback.fileSizeBytes());
+        return new AudioMetadata(title, artist, album, "flac", fallback.fileSizeBytes(), lyrics, cover);
+    }
+
+    private record FlacPicture(int pictureType, byte[] data) {}
+
+    private static FlacPicture parseFlacPicture(byte[] buf) {
+        if (buf.length < 32) {
+            return null;
+        }
+        int pos = 0;
+        int picType = readIntBE(buf, pos);
+        pos += 4;
+        int mimeLen = readIntBE(buf, pos);
+        pos += 4;
+        if (mimeLen < 0 || pos + mimeLen + 4 > buf.length) {
+            return null;
+        }
+        pos += mimeLen;
+        int descLen = readIntBE(buf, pos);
+        pos += 4;
+        if (descLen < 0 || pos + descLen + 20 > buf.length) {
+            return null;
+        }
+        pos += descLen;
+        pos += 16; // width, height, depth, colors
+        int dataLen = readIntBE(buf, pos);
+        pos += 4;
+        if (dataLen <= 0 || dataLen > MAX_COVER_BYTES || pos + dataLen > buf.length) {
+            return null;
+        }
+        byte[] data = new byte[dataLen];
+        System.arraycopy(buf, pos, data, 0, dataLen);
+        return new FlacPicture(picType, data);
     }
 
     private static Map<String, String> parseVorbisComments(byte[] buf, int start, int length) {
@@ -124,7 +183,7 @@ public final class RangeTagParser implements TagParser {
         return map;
     }
 
-    private static AudioMetadata tryParseId3v2(byte[] head, AudioMetadata fallback) {
+    private static AudioMetadata tryParseId3v2(byte[] head, SeekableAudioSource source, AudioMetadata fallback) {
         if (head.length < 10
                 || head[0] != 'I'
                 || head[1] != 'D'
@@ -136,31 +195,52 @@ public final class RangeTagParser implements TagParser {
             return null;
         }
         int tagSize = readSynchsafeInt(head, 6);
-        int limit = Math.min(head.length, 10 + tagSize);
+        int tagEnd = (int) Math.min(source.length(), 10L + tagSize);
+
+        // 若 ID3v2 标签大于初始探测块且不超过封面/歌词预算，按需补读一次完整头部标签区
+        byte[] buf = head;
+        if (tagEnd > buf.length && tagEnd <= MAX_COVER_BYTES + MAX_HEAD_PROBE_BYTES) {
+            try {
+                buf = source.readRange(new ByteRange(0L, tagEnd)).data();
+            } catch (IOException | RuntimeException ignored) {
+                buf = head;
+            }
+        }
+        int limit = Math.min(buf.length, tagEnd);
         int pos = 10;
 
         String title = null;
         String artist = null;
         String album = null;
+        String lyrics = "";
+        byte[] cover = null;
 
         while (pos + 10 <= limit) {
-            if (head[pos] == 0) {
+            if (buf[pos] == 0) {
                 break;
             }
-            String frameId = new String(head, pos, 4, StandardCharsets.US_ASCII);
-            int frameSize = majorVersion == 4 ? readSynchsafeInt(head, pos + 4) : readIntBE(head, pos + 4);
+            String frameId = new String(buf, pos, 4, StandardCharsets.US_ASCII);
+            int frameSize = majorVersion == 4 ? readSynchsafeInt(buf, pos + 4) : readIntBE(buf, pos + 4);
             pos += 10;
             if (frameSize <= 0 || pos + frameSize > limit) {
                 break;
             }
-            if ("TIT2".equals(frameId) || "TPE1".equals(frameId) || "TALB".equals(frameId)) {
-                String value = decodeId3Text(head, pos, frameSize);
-                switch (frameId) {
-                    case "TIT2" -> title = value;
-                    case "TPE1" -> artist = value;
-                    case "TALB" -> album = value;
-                    default -> {
+            switch (frameId) {
+                case "TIT2" -> title = decodeId3Text(buf, pos, frameSize);
+                case "TPE1" -> artist = decodeId3Text(buf, pos, frameSize);
+                case "TALB" -> album = decodeId3Text(buf, pos, frameSize);
+                case "USLT" -> {
+                    String parsed = decodeId3Uslt(buf, pos, frameSize);
+                    if (!parsed.isBlank() && lyrics.isBlank()) {
+                        lyrics = parsed;
                     }
+                }
+                case "APIC" -> {
+                    if (cover == null && frameSize <= MAX_COVER_BYTES) {
+                        cover = decodeId3Apic(buf, pos, frameSize);
+                    }
+                }
+                default -> {
                 }
             }
             pos += frameSize;
@@ -171,7 +251,87 @@ public final class RangeTagParser implements TagParser {
                 nonBlankOr(artist, ""),
                 nonBlankOr(album, ""),
                 fallback.format(),
-                fallback.fileSizeBytes());
+                fallback.fileSizeBytes(),
+                lyrics,
+                cover);
+    }
+
+    private static String decodeId3Uslt(byte[] buf, int offset, int length) {
+        if (length <= 5) {
+            return "";
+        }
+        int encoding = buf[offset] & 0xFF;
+        Charset charset = id3Charset(encoding);
+        int start = offset + 4; // skip encoding + 3-byte language
+        int end = offset + length;
+        int textStart = skipNullTerminated(buf, start, end, encoding);
+        if (textStart >= end) {
+            return "";
+        }
+        return trimNulls(new String(buf, textStart, end - textStart, charset));
+    }
+
+    private static byte[] decodeId3Apic(byte[] buf, int offset, int length) {
+        if (length <= 4) {
+            return null;
+        }
+        int encoding = buf[offset] & 0xFF;
+        int end = offset + length;
+        int pos = offset + 1;
+        // mime type (always ISO-8859-1 null-terminated)
+        while (pos < end && buf[pos] != 0) {
+            pos++;
+        }
+        pos++; // skip null
+        if (pos >= end) {
+            return null;
+        }
+        pos++; // skip picture type
+        pos = skipNullTerminated(buf, pos, end, encoding);
+        int imgLen = end - pos;
+        if (imgLen <= 0 || imgLen > MAX_COVER_BYTES) {
+            return null;
+        }
+        byte[] img = new byte[imgLen];
+        System.arraycopy(buf, pos, img, 0, imgLen);
+        return img;
+    }
+
+    private static int skipNullTerminated(byte[] buf, int pos, int end, int encoding) {
+        if (encoding == 1 || encoding == 2) {
+            while (pos + 1 < end) {
+                if (buf[pos] == 0 && buf[pos + 1] == 0) {
+                    return pos + 2;
+                }
+                pos += 2;
+            }
+            return end;
+        }
+        while (pos < end) {
+            if (buf[pos] == 0) {
+                return pos + 1;
+            }
+            pos++;
+        }
+        return end;
+    }
+
+    private static Charset id3Charset(int encoding) {
+        return switch (encoding) {
+            case 1 -> StandardCharsets.UTF_16;
+            case 2 -> StandardCharsets.UTF_16BE;
+            case 3 -> StandardCharsets.UTF_8;
+            default -> StandardCharsets.ISO_8859_1;
+        };
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v;
+            }
+        }
+        return "";
     }
 
     private static AudioMetadata tryParseId3v1(byte[] tail, AudioMetadata fallback) {

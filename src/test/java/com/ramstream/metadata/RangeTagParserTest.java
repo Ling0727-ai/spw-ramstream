@@ -17,10 +17,11 @@ class RangeTagParserTest {
         ByteArrayOutputStream block = new ByteArrayOutputStream();
         writeIntLE(block, 6);
         block.write("libFLAC".getBytes(StandardCharsets.UTF_8), 0, 6);
-        writeIntLE(block, 3);
+        writeIntLE(block, 4);
         writeVorbisEntry(block, "TITLE=Nocturne");
         writeVorbisEntry(block, "ARTIST=Chopin");
         writeVorbisEntry(block, "ALBUM=Complete Works");
+        writeVorbisEntry(block, "LYRICS=[00:01.00]Hello FLAC lyrics");
 
         byte[] commentBytes = block.toByteArray();
         ByteArrayOutputStream file = new ByteArrayOutputStream();
@@ -39,6 +40,7 @@ class RangeTagParserTest {
             assertEquals("Chopin", meta.artist());
             assertEquals("Complete Works", meta.album());
             assertEquals("flac", meta.format());
+            assertEquals("[00:01.00]Hello FLAC lyrics", meta.lyrics());
         }
     }
 
@@ -48,6 +50,7 @@ class RangeTagParserTest {
         writeId3v2Frame(frames, "TIT2", "Moonlight");
         writeId3v2Frame(frames, "TPE1", "Beethoven");
         writeId3v2Frame(frames, "TALB", "Sonatas");
+        writeId3v2UsltFrame(frames, "[00:05.00]Hello USLT lyrics");
 
         byte[] frameBytes = frames.toByteArray();
         ByteArrayOutputStream file = new ByteArrayOutputStream();
@@ -64,6 +67,7 @@ class RangeTagParserTest {
             assertEquals("Moonlight", meta.title());
             assertEquals("Beethoven", meta.artist());
             assertEquals("Sonatas", meta.album());
+            assertEquals("[00:05.00]Hello USLT lyrics", meta.lyrics());
         }
     }
 
@@ -106,6 +110,23 @@ class RangeTagParserTest {
         out.write(0);
         out.write(3); // UTF-8
         out.write(payload, 0, payload.length);
+    }
+
+    private static void writeId3v2UsltFrame(ByteArrayOutputStream out, String lyrics) {
+        byte[] lang = "chi".getBytes(StandardCharsets.US_ASCII);
+        byte[] text = lyrics.getBytes(StandardCharsets.UTF_8);
+        int size = 1 + 3 + 1 + text.length; // enc + lang + empty desc null + text
+        out.write("USLT".getBytes(StandardCharsets.US_ASCII), 0, 4);
+        out.write((size >>> 24) & 0xFF);
+        out.write((size >>> 16) & 0xFF);
+        out.write((size >>> 8) & 0xFF);
+        out.write(size & 0xFF);
+        out.write(0);
+        out.write(0);
+        out.write(3); // UTF-8
+        out.write(lang, 0, 3);
+        out.write(0); // content descriptor terminator
+        out.write(text, 0, text.length);
     }
 
     private static void writeIntLE(ByteArrayOutputStream out, int v) {

@@ -8,7 +8,22 @@ public final class TagData {
     private TagData() {
     }
 
-    public record AudioMetadata(String title, String artist, String album, String format, long fileSizeBytes) {
+    public record AudioMetadata(
+            String title,
+            String artist,
+            String album,
+            String format,
+            long fileSizeBytes,
+            String lyrics,
+            byte[] coverBytes) {
+
+        public AudioMetadata(String title, String artist, String album, String format, long fileSizeBytes) {
+            this(title, artist, album, format, fileSizeBytes, "", null);
+        }
+
+        public AudioMetadata {
+            lyrics = lyrics == null ? "" : lyrics;
+        }
 
         public static AudioMetadata fallback(String displayName, long fileSizeBytes) {
             String title = stripExtension(displayName == null ? "Unknown" : displayName);

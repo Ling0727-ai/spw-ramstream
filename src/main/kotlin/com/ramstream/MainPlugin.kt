@@ -8,6 +8,7 @@ import com.ramstream.common.config.SourceConfigStore
 import com.ramstream.common.config.SourceConfigStore.StoredSource
 import com.ramstream.common.config.SourceConfigTemplate
 import com.ramstream.common.logging.SensitiveRedactor
+import com.ramstream.metadata.RangeTagParser
 import com.ramstream.playback.hook.SpwHookBridge
 import com.ramstream.playback.hook.SpwPlaybackHook
 import com.ramstream.playback.hook.nativeui.NativePageBackend
@@ -18,10 +19,12 @@ import com.ramstream.source.lx.LxScriptData.LxScriptEntry
 import com.ramstream.source.lx.LxScriptStore
 import com.ramstream.source.memory.InMemoryAudioSource
 import com.ramstream.source.online.OnlineChartClient
+import com.ramstream.source.online.OnlineMetadataClient
 import com.ramstream.source.online.OnlineSearchClient
 import com.ramstream.source.online.OnlineTrackData.OnlinePlatform
 import com.ramstream.source.online.OnlineTrackData.OnlineTrack
 import com.ramstream.source.http.HttpSourceFactory
+import com.ramstream.source.shared.AudioSourceData.ByteRange
 import com.ramstream.source.shared.LazyRemoteAudioSource
 import com.ramstream.source.shared.RemoteSourceData.RemoteEntry
 import com.ramstream.source.shared.SeekableAudioSource
@@ -38,6 +41,9 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Level
 import java.util.logging.Logger
 
@@ -73,6 +79,12 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
 
     private val webDavPool = ConcurrentHashMap<String, WebDavClient>()
     private val smbPool = ConcurrentHashMap<String, SmbClientSession>()
+    private val tagParser = RangeTagParser()
+    private val trackMetadataLoaders = ConcurrentHashMap<String, () -> Pair<ByteArray?, String>>()
+    private val metadataGeneration = AtomicLong(0L)
+    private val metadataExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "spw-ramstream-metadata").apply { isDaemon = true }
+    }
 
     @Volatile
     private var onlineSearchClient: OnlineSearchClient? = null
@@ -110,6 +122,7 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         val searchClient = OnlineSearchClient.createDefault()
         onlineSearchClient = searchClient
         val chartClient = OnlineChartClient(searchClient.httpClient())
+        val onlineMetaClient = OnlineMetadataClient(searchClient.httpClient())
         val quickJs = LxQuickJsRuntime(searchClient.httpClient())
         lxRuntime = quickJs
 
@@ -133,6 +146,52 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         fun evictSourceClient(id: String) {
             webDavPool.remove(id)
             smbPool.remove(id)?.close()
+        }
+
+        fun registerMetadataLoader(stableId: String, loader: () -> Pair<ByteArray?, String>) {
+            if (trackMetadataLoaders.size > 512) {
+                trackMetadataLoaders.clear()
+            }
+            trackMetadataLoaders[stableId] = loader
+        }
+
+        fun dispatchMetadata(stableId: String) {
+            val loader = trackMetadataLoaders[stableId] ?: return
+            val gen = metadataGeneration.incrementAndGet()
+            metadataExecutor.submit {
+                if (metadataGeneration.get() != gen) return@submit
+                runCatching {
+                    val (cover, lyrics) = loader()
+                    if (metadataGeneration.get() != gen) return@submit
+                    bridgeRef.publishMetadata(cover, lyrics)
+                }.onFailure { err ->
+                    logger.log(Level.FINE, "Failed to load/publish track metadata for $stableId", err)
+                }
+            }
+        }
+
+        fun readSidecarLrc(src: StoredSource, entry: RemoteEntry): String {
+            return runCatching {
+                val baseName = entry.name().substringBeforeLast('.')
+                val targetName = "$baseName.lrc"
+                val parentPath = entry.path().substringBeforeLast('/', "")
+                val lrcEntry = if (src.type() == "webdav") {
+                    val dav = getWebDav(src)
+                    dav.listDirectory(parentPath).firstOrNull { !it.directory() && it.name().equals(targetName, ignoreCase = true) }
+                        ?: return@runCatching ""
+                } else {
+                    val smb = getSmb(src)
+                    smb.listDirectory(parentPath).firstOrNull { !it.directory() && it.name().equals(targetName, ignoreCase = true) }
+                        ?: return@runCatching ""
+                }
+                val lrcSource = if (src.type() == "webdav") getWebDav(src).openAudio(lrcEntry) else getSmb(src).openAudio(lrcEntry)
+                lrcSource.use { s ->
+                    val maxLen = minOf(s.length(), 256L * 1024L).toInt()
+                    if (maxLen <= 0) return@runCatching ""
+                    val bytes = s.readRange(ByteRange(0L, maxLen)).data()
+                    String(bytes, StandardCharsets.UTF_8)
+                }
+            }.getOrDefault("")
         }
 
         val pageBackend = object : NativePageBackend {
@@ -181,6 +240,13 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                     }
                     val cached = CachingAudioSource(lazySource, cache, false)
                     val url = server.registerSource(cached)
+                    registerMetadataLoader(stableId) {
+                        val sidecarLyrics = readSidecarLrc(src, entry)
+                        val parsed = runCatching { tagParser.parse(cached) }.getOrNull()
+                        val lyrics = sidecarLyrics.ifBlank { parsed?.lyrics().orEmpty() }
+                        val cover = parsed?.coverBytes()
+                        cover to lyrics
+                    }
                     SpwPlaybackHook.QueueTrack(
                         id = stableId,
                         title = entry.name().substringBeforeLast('.'),
@@ -190,7 +256,12 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                     )
                 }
                 if (queueTracks.isEmpty()) return false
-                return bridgeRef.playQueueInSpw(queueTracks, startIndex.coerceIn(0, queueTracks.lastIndex))
+                val safeStart = startIndex.coerceIn(0, queueTracks.lastIndex)
+                val ok = bridgeRef.playQueueInSpw(queueTracks, safeStart)
+                if (ok) {
+                    dispatchMetadata(queueTracks[safeStart].id)
+                }
+                return ok
             }
 
             override fun cacheStats(): CacheStats = cache.stats()
@@ -256,17 +327,29 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 )
                 val cached = CachingAudioSource(remote, cache, false)
                 val loopbackUrl = server.registerSource(cached)
-                return bridgeRef.playInSpw(
+                registerMetadataLoader(track.stableId()) {
+                    val meta = onlineMetaClient.fetch(track)
+                    meta.coverBytes() to meta.lyrics()
+                }
+                val ok = bridgeRef.playInSpw(
                     track.stableId(),
                     track.title(),
                     track.artist(),
                     track.album(),
                     loopbackUrl,
                 )
+                if (ok) {
+                    dispatchMetadata(track.stableId())
+                }
+                return ok
             }
         }
 
-        val bridge = SpwHookBridge(pageBackend) { openInBrowser(uiUrl) }
+        val bridge = SpwHookBridge(
+            pageBackend = pageBackend,
+            onOpenConsole = { openInBrowser(uiUrl) },
+            onTrackLoaded = { stableId -> dispatchMetadata(stableId) },
+        )
         bridgeRef = bridge
         hookBridge = bridge
         bridge.install()
@@ -354,6 +437,8 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             lxRuntime?.close()
             lxRuntime = null
             onlineSearchClient = null
+            trackMetadataLoaders.clear()
+            metadataExecutor.shutdownNow()
             logger.info { "Salt RAMStream stopped cleanly" }
         } finally {
             super.stop()
