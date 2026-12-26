@@ -618,16 +618,19 @@ public final class LxQuickJsRuntime implements Closeable {
               if (typeof globalThis.crypto !== 'object' || globalThis.crypto === null) {
                 globalThis.crypto = {};
               }
-              if (typeof globalThis.crypto.getRandomValues !== 'function') {
-                globalThis.crypto.getRandomValues = (arr) => {
-                  if (!arr || !arr.length) return arr;
-                  const hex = lx_host.randomHex(arr.length);
-                  for (let i = 0; i < arr.length; i++) {
-                    arr[i] = parseInt(hex.substr(i * 2, 2), 16) || 0;
-                  }
-                  return arr;
-                };
-              }
+              globalThis.crypto.getRandomValues = (arr) => {
+                if (!arr) return arr;
+                const view = (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(arr))
+                  ? new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength)
+                  : arr;
+                const len = view.length || 0;
+                if (len <= 0) return arr;
+                const hex = lx_host.randomHex(len);
+                for (let i = 0; i < len; i++) {
+                  view[i] = parseInt(hex.substr(i * 2, 2), 16) || 0;
+                }
+                return arr;
+              };
               const request = (url, options, callback) => {
                 const opts = typeof options === 'function' ? {} : (options || {});
                 const cb = typeof options === 'function' ? options : callback;
@@ -653,9 +656,11 @@ public final class LxQuickJsRuntime implements Closeable {
                   if (cancelled) return;
                   const isJsonCt = String(reqHeaders['Content-Type'] || reqHeaders['content-type'] || '')
                     .toLowerCase().includes('application/json');
-                  const serializedBody = (reqBody && typeof reqBody === 'object' && !reqBody.__lxBuf && isJsonCt)
-                    ? JSON.stringify(reqBody)
-                    : (reqBody !== undefined ? reqBody : null);
+                  const serializedBody = (reqBody && typeof reqBody === 'object' && reqBody.__lxBuf)
+                    ? { __lxBuf: true, b64: reqBody.b64 }
+                    : ((reqBody && typeof reqBody === 'object' && isJsonCt)
+                      ? JSON.stringify(reqBody)
+                      : (reqBody !== undefined ? reqBody : null));
                   const rawResp = lx_host.httpRequest(JSON.stringify({
                     url: String(url),
                     method: opts.method || 'GET',
@@ -693,28 +698,48 @@ public final class LxQuickJsRuntime implements Closeable {
                 Promise.resolve().then(run);
                 return () => { cancelled = true; };
               };
-              const __makeBuf = (b64) => ({
-                __lxBuf: true,
-                b64: String(b64 || ''),
-                get length() {
-                  const s = this.b64;
-                  if (!s) return 0;
-                  const pad = s.endsWith('==') ? 2 : (s.endsWith('=') ? 1 : 0);
-                  return Math.max(0, Math.floor((s.length * 3) / 4) - pad);
-                },
-                toString(enc) {
-                  return utils.buffer.bufToString(this, enc || 'utf8');
-                },
-              });
+              const __b64ToBytes = (b64) => {
+                const s = lx_host.base64DecodeLatin1(String(b64 || ''));
+                const arr = new Uint8Array(s.length);
+                for (let i = 0; i < s.length; i++) arr[i] = s.charCodeAt(i) & 0xff;
+                return arr;
+              };
+              const __bytesToB64 = (bytes) => {
+                let s = '';
+                for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i] & 0xff);
+                return lx_host.base64EncodeLatin1(s);
+              };
+              const __makeBuf = (b64) => {
+                const arr = __b64ToBytes(b64);
+                Object.defineProperty(arr, '__lxBuf', { value: true, enumerable: false });
+                Object.defineProperty(arr, 'b64', { get() { return __bytesToB64(this); }, enumerable: false });
+                Object.defineProperty(arr, 'toString', {
+                  value: function(enc) {
+                    return utils.buffer.bufToString(this, enc || 'utf8');
+                  },
+                  enumerable: false,
+                });
+                Object.defineProperty(arr, 'subarray', {
+                  value: function(start, end) {
+                    return __makeBuf(__bytesToB64(Uint8Array.prototype.subarray.call(this, start, end)));
+                  },
+                  enumerable: false,
+                });
+                Object.defineProperty(arr, 'slice', {
+                  value: function(start, end) {
+                    return __makeBuf(__bytesToB64(Uint8Array.prototype.slice.call(this, start, end)));
+                  },
+                  enumerable: false,
+                });
+                return arr;
+              };
               const __toB64 = (input, enc) => {
-                if (input && typeof input === 'object' && input.__lxBuf) return input.b64;
+                if (input && typeof input === 'object' && input.__lxBuf) return __bytesToB64(input);
                 if (Array.isArray(input) || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(input))) {
                   const bytes = Array.isArray(input)
                     ? input
                     : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-                  let s = '';
-                  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i] & 0xff);
-                  return lx_host.base64EncodeLatin1(s);
+                  return __bytesToB64(bytes);
                 }
                 const e = String(enc || 'utf8').toLowerCase();
                 const str = String(input == null ? '' : input);

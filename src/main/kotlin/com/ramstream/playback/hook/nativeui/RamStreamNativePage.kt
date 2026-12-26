@@ -666,6 +666,7 @@ private fun OnlineSearchPanel(
                                 ioExecutor.submit {
                                     runCatching { backend.playOnlineTrack(track, quality) }
                                         .onSuccess { ok ->
+                                            refreshScripts()
                                             status = if (ok) {
                                                 "正在 SPW 中播放：${track.title()} — ${track.artist()}"
                                             } else {
@@ -673,6 +674,7 @@ private fun OnlineSearchPanel(
                                             }
                                         }
                                         .onFailure { err ->
+                                            refreshScripts()
                                             error = err.message ?: err.javaClass.simpleName
                                             status = "解析失败"
                                         }

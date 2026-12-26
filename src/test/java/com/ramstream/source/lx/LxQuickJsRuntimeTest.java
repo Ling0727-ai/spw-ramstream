@@ -93,4 +93,47 @@ class LxQuickJsRuntimeTest {
             assertEquals("https://example.com/mf/777/lossless.flac", url.toString());
         }
     }
+
+    @Test
+    void randomBytesAndGetRandomValuesReturnNonZeroUniqueIndexedBytes() throws Exception {
+        String rngScript = """
+                const { EVENT_NAMES, on, send, utils } = globalThis.lx;
+                function toHex(arr) {
+                  let s = '';
+                  for (let i = 0; i < arr.length; i++) s += (arr[i] || 0).toString(16).padStart(2, '0');
+                  return s;
+                }
+                on(EVENT_NAMES.request, async () => {
+                  const rb = utils.crypto.randomBytes(16);
+                  if (!(rb instanceof Uint8Array) || rb.length !== 16) {
+                    throw new Error('randomBytes must be a 16-byte Uint8Array');
+                  }
+                  const h1 = toHex(rb);
+                  const h2 = toHex(utils.crypto.randomBytes(16));
+                  const u1 = new Uint8Array(16);
+                  crypto.getRandomValues(u1);
+                  const h3 = toHex(u1);
+                  const zeros = '0'.repeat(32);
+                  if (h1 === zeros || h2 === zeros || h3 === zeros) {
+                    throw new Error(`zero nonce detected: ${h1},${h2},${h3}`);
+                  }
+                  if (h1 === h2 || h1 === h3) {
+                    throw new Error(`repeated nonce detected: ${h1},${h2},${h3}`);
+                  }
+                  if (rb.toString('hex') !== h1) {
+                    throw new Error(`toString hex mismatch: ${rb.toString('hex')} vs ${h1}`);
+                  }
+                  return `https://example.com/ok/${h1}/${h3}`;
+                });
+                send(EVENT_NAMES.inited, { sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });
+                """;
+        LxScriptEntry entry = new LxScriptEntry("lx-rng", "RngMock", "1.0.0", "", "rng.js");
+        try (LxQuickJsRuntime runtime = new LxQuickJsRuntime(new OkHttpClient())) {
+            runtime.loadScript(entry, rngScript);
+            URI url = runtime.resolveMusicUrl(
+                    new OnlineTrack(OnlinePlatform.WY, "1", "S", "A", "Al", 1000, "", ""),
+                    "128k");
+            assertTrue(url.toString().startsWith("https://example.com/ok/"));
+        }
+    }
 }
