@@ -10,8 +10,11 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.MessageDigest;
+import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -24,6 +27,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -198,6 +204,22 @@ public final class LxQuickJsRuntime implements Closeable {
                         return "";
                     }
                 })
+                .addStringToString("hexEncodeFromBase64", b64 -> {
+                    try {
+                        return HEX.formatHex(Base64.getDecoder().decode(b64 == null ? "" : b64));
+                    } catch (IllegalArgumentException ex) {
+                        return "";
+                    }
+                })
+                .addStringToString("base64EncodeFromHex", hex -> {
+                    try {
+                        return Base64.getEncoder().encodeToString(HEX.parseHex(hex == null ? "" : hex));
+                    } catch (IllegalArgumentException ex) {
+                        return "";
+                    }
+                })
+                .addStringToString("aesEncrypt", this::executeAesEncrypt)
+                .addStringToString("rsaEncrypt", this::executeRsaEncrypt)
                 .build();
 
         Engine engine = Engine.builder().addBuiltins(builtins).build();
@@ -253,14 +275,81 @@ public final class LxQuickJsRuntime implements Closeable {
                 result.put("statusCode", response.code());
                 result.put("headers", respHeaders);
                 result.put("body", bodyText);
+                appendDiagLog(method, url, response.code(), bodyText.length(), null);
             }
         } catch (Throwable ex) {
-            result.put("error", ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+            String errMsg = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+            result.put("error", errMsg);
             result.put("statusCode", 0);
             result.put("headers", Map.of());
             result.put("body", "");
+            appendDiagLog("ERR", reqJson, 0, 0, errMsg);
         }
         return MiniJson.stringify(result);
+    }
+
+    private static void appendDiagLog(String method, String urlOrRaw, int status, int bodyLen, String err) {
+        try {
+            String host = "";
+            try {
+                host = URI.create(urlOrRaw).getHost();
+            } catch (Exception ignored) {
+            }
+            java.nio.file.Path logPath = java.nio.file.Path.of(
+                    System.getProperty("user.home"), ".spw-ramstream", "lx-http.log");
+            java.nio.file.Files.createDirectories(logPath.getParent());
+            String line = java.time.Instant.now() + " " + method + " host=" + (host == null ? "?" : host)
+                    + " status=" + status + " bodyLen=" + bodyLen
+                    + (err != null ? " err=" + err : "") + "\n";
+            java.nio.file.Files.writeString(
+                    logPath,
+                    line,
+                    StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String executeAesEncrypt(String json) {
+        try {
+            Map<String, Object> req = MiniJson.parseObject(json);
+            byte[] data = Base64.getDecoder().decode(str(req.get("data")));
+            byte[] key = Base64.getDecoder().decode(str(req.get("key")));
+            String ivB64 = str(req.get("iv"));
+            String modeRaw = str(req.get("mode")).toLowerCase();
+            boolean isEcb = modeRaw.contains("ecb");
+            String transformation = isEcb ? "AES/ECB/PKCS5Padding" : "AES/CBC/PKCS5Padding";
+            Cipher cipher = Cipher.getInstance(transformation);
+            SecretKeySpec keySpec = new SecretKeySpec(key, "AES");
+            if (isEcb) {
+                cipher.init(Cipher.ENCRYPT_MODE, keySpec);
+            } else {
+                byte[] iv = ivB64.isEmpty() ? new byte[16] : Base64.getDecoder().decode(ivB64);
+                cipher.init(Cipher.ENCRYPT_MODE, keySpec, new IvParameterSpec(iv));
+            }
+            return Base64.getEncoder().encodeToString(cipher.doFinal(data));
+        } catch (Exception ex) {
+            throw new RuntimeException("AES encrypt failed: " + ex.getMessage(), ex);
+        }
+    }
+
+    private String executeRsaEncrypt(String json) {
+        try {
+            Map<String, Object> req = MiniJson.parseObject(json);
+            byte[] data = Base64.getDecoder().decode(str(req.get("data")));
+            String pem = str(req.get("key"))
+                    .replace("-----BEGIN PUBLIC KEY-----", "")
+                    .replace("-----END PUBLIC KEY-----", "")
+                    .replaceAll("\\s+", "");
+            byte[] der = Base64.getDecoder().decode(pem);
+            PublicKey pubKey = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+            Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+            cipher.init(Cipher.ENCRYPT_MODE, pubKey);
+            return Base64.getEncoder().encodeToString(cipher.doFinal(data));
+        } catch (Exception ex) {
+            throw new RuntimeException("RSA encrypt failed: " + ex.getMessage(), ex);
+        }
     }
 
     private void destroyRunner() {
@@ -411,20 +500,51 @@ public final class LxQuickJsRuntime implements Closeable {
                 Promise.resolve().then(run);
                 return () => { cancelled = true; };
               };
+              const __toB64 = (input, enc) => {
+                if (input && typeof input === 'object' && input.__lxBuf) return input.b64;
+                if (Array.isArray(input)) {
+                  const s = input.map(n => String.fromCharCode(n & 0xff)).join('');
+                  return lx_host.base64Encode(s);
+                }
+                const e = String(enc || 'utf8').toLowerCase();
+                const str = String(input == null ? '' : input);
+                if (e === 'base64') return str;
+                if (e === 'hex') return lx_host.base64EncodeFromHex(str);
+                return lx_host.base64Encode(str);
+              };
               const utils = {
                 buffer: {
-                  from: (str, enc) => {
-                    if (enc === 'base64') return lx_host.base64Decode(String(str));
-                    return String(str);
-                  },
+                  from: (data, enc) => ({ __lxBuf: true, b64: __toB64(data, enc) }),
                   bufToString: (buf, enc) => {
-                    if (enc === 'base64') return lx_host.base64Encode(String(buf));
-                    return String(buf);
+                    const b64 = __toB64(buf, 'base64');
+                    const e = String(enc || 'utf8').toLowerCase();
+                    if (e === 'base64') return b64;
+                    if (e === 'hex') return lx_host.hexEncodeFromBase64(b64);
+                    return lx_host.base64Decode(b64);
                   },
                 },
                 crypto: {
                   md5: (str) => lx_host.md5(String(str)),
-                  randomBytes: (size) => lx_host.randomHex(Number(size) || 16),
+                  randomBytes: (size) => {
+                    const hex = lx_host.randomHex(Number(size) || 16);
+                    return { __lxBuf: true, b64: lx_host.base64EncodeFromHex(hex) };
+                  },
+                  aesEncrypt: (buffer, mode, key, iv) => {
+                    const outB64 = lx_host.aesEncrypt(JSON.stringify({
+                      data: __toB64(buffer, 'utf8'),
+                      mode: String(mode || 'aes-128-cbc'),
+                      key: __toB64(key, 'utf8'),
+                      iv: iv != null ? __toB64(iv, 'utf8') : '',
+                    }));
+                    return { __lxBuf: true, b64: outB64 };
+                  },
+                  rsaEncrypt: (buffer, key) => {
+                    const outB64 = lx_host.rsaEncrypt(JSON.stringify({
+                      data: __toB64(buffer, 'utf8'),
+                      key: String(key || ''),
+                    }));
+                    return { __lxBuf: true, b64: outB64 };
+                  },
                 },
               };
               let scriptInfo = { name: '', version: '1.0.0', description: '' };
